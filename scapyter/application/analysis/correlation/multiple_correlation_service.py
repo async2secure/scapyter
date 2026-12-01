@@ -5,6 +5,7 @@ from scapyter.domain.analysis.correlation.trace_statistics_accumulator import (
 from scapyter.domain.analysis.correlation.value_objects.correlation_functions import (
     CorrelationFunction,
 )
+from scapyter.domain.progress import ProgressCallback
 from scapyter.domain.value_object import (
     DataSource,
     CpaByteResult,
@@ -25,10 +26,13 @@ class MultiCorrelationService:
         self,
         correlation_functions: list[CorrelationFunction],
         batch_size: int = 50,
+        on_progress: ProgressCallback | None = None,
     ) -> list[CpaByteResult]:
         trace_statistics_accumulator = TraceStatisticsAccumulator()
 
-        for batch in self._trace_batch_service.batches(batch_size):
+        for batch in self._trace_batch_service.batches(
+            batch_size, on_progress=on_progress
+        ):
             known_data = batch.metadata[self._data_source.value]
 
             # shared: updated once per batch, not once per byte

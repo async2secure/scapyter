@@ -1,7 +1,7 @@
 import numpy as np
-from tqdm import tqdm
 
 from scapyter.domain.analysis.tvla.calculator import TvlaCalculator
+from scapyter.domain.progress import ProgressCallback, track
 from scapyter.domain.progress_range.progress_range import get_progress_batch
 from scapyter.domain.repository.project_file_reader import ProjectFileReader
 from scapyter.domain.tvla.value_objects import TvlaResult
@@ -70,12 +70,25 @@ class TvlaService:
     # ------------------------------------------------------------------ #
     # Public API
     # ------------------------------------------------------------------ #
-    def calculate(self, batch_size: int = 50) -> TvlaResult:
-        """Calculates TVLA over the configured trace range."""
+    def calculate(
+        self,
+        batch_size: int = 50,
+        on_progress: ProgressCallback | None = None,
+    ) -> TvlaResult:
+        """Calculates TVLA over the configured trace range.
+
+        on_progress(done, total) is called after each batch; without it a
+        tqdm bar is shown.
+        """
         self._reset()
 
         trace_range = self._range_parameters.trace_range
-        self.update(trace_range, batch_size=batch_size, show_progress=True)
+        self.update(
+            trace_range,
+            batch_size=batch_size,
+            show_progress=True,
+            on_progress=on_progress,
+        )
 
         return self._create_result(
             trace_start=trace_range.start,
@@ -86,6 +99,7 @@ class TvlaService:
         self,
         step_size: int,
         batch_size: int = 50,
+        on_progress: ProgressCallback | None = None,
     ) -> list[TvlaResult]:
         """
         Calculates TVLA incrementally over the configured trace range.
@@ -115,10 +129,11 @@ class TvlaService:
 
         results: list[TvlaResult] = []
 
-        for end_val in tqdm(
+        for end_val in track(
             end_points,
             desc="Running Progressive TVLA",
             unit="step",
+            on_progress=on_progress,
         ):
             self.update(
                 Range(current_pos, end_val),
@@ -144,11 +159,15 @@ class TvlaService:
         trace_range: Range,
         batch_size: int = 50,
         show_progress: bool = False,
+        on_progress: ProgressCallback | None = None,
     ) -> None:
         """
         Adds a range of traces to the accumulated TVLA state.
         State is preserved between calls; ranges may be fed in any order
         because group membership comes from each trace's own metadata.
+
+        Progress is reported to on_progress if given, otherwise shown with
+        tqdm when show_progress is True.
         """
         _, batch_range_list = get_progress_batch(
             batch_size=batch_size,
@@ -159,12 +178,11 @@ class TvlaService:
         sample_range = self._range_parameters.sample_range
 
         batch_iterator = batch_range_list
-        if show_progress:
-            batch_iterator = tqdm(
+        if show_progress or on_progress is not None:
+            batch_iterator = track(
                 batch_range_list,
-                total=len(batch_range_list),
                 desc="Calculating TVLA",
-                unit="batch",
+                on_progress=on_progress,
             )
 
         for batch_range in batch_iterator:

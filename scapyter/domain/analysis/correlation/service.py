@@ -1,11 +1,10 @@
-from tqdm import tqdm
-
 from scapyter.domain.analysis.correlation.trace_statistics_accumulator import (
     TraceStatisticsAccumulator,
 )
 from scapyter.domain.analysis.correlation.value_objects.correlation_functions import (
     CorrelationFunction,
 )
+from scapyter.domain.progress import ProgressCallback, track
 from scapyter.domain.progress_range.progress_range import get_progress_batch
 from scapyter.domain.repository.project_file_reader import ProjectFileReader
 from scapyter.domain.value_object import (
@@ -31,6 +30,7 @@ class CorrelationService:
         self,
         correlation_function: CorrelationFunction,
         batch_size: int = 50,
+        on_progress: ProgressCallback | None = None,
     ) -> CpaByteResult:
         trace_statistics_accumulator = TraceStatisticsAccumulator()
 
@@ -42,10 +42,10 @@ class CorrelationService:
             trace_range=trace_range,
         )
 
-        for batch_range in tqdm(
+        for batch_range in track(
             batch_range_list,
             desc=f"Byte {correlation_function.leakage_model.byte_location}",
-            unit="batch",
+            on_progress=on_progress,
         ):
             batch = self._project_file_reader.get_batch(
                 batch_range,

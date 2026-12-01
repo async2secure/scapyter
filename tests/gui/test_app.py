@@ -1,0 +1,237 @@
+import asyncio
+import io
+import json
+
+import nbformat
+import numpy as np
+import pytest
+
+pytest.importorskip("panel")
+
+from scapyter.application.config import CpaConfig, TvlaConfig
+from scapyter.gui.app import ScapyterApp, rank_table
+from tests.conftest import KEY
+
+
+def run(tab):
+    asyncio.run(tab._on_run())
+
+
+def test_app_loads_file_and_fills_ranges(aes_file):
+    app = ScapyterApp(aes_file)
+    app.__panel__()
+
+    assert app.state.trace_count == 600
+    assert app.state.sample_count == 60
+    assert app.state.metadata_fields == ["key", "plaintext"]
+    assert app.cpa.ranges.trace_end.value == 600
+    assert app.viewer.ranges.sample_end.value == 60
+    assert "600 traces" in app.project.info.object
+
+
+def test_bad_path_shows_error(tmp_path):
+    app = ScapyterApp()
+    app.project.path_input.value = str(tmp_path / "missing.h5")
+    app.project._on_load()
+    assert app.project.error.visible
+    assert not app.state.loaded
+
+
+def test_running_without_file_shows_error():
+    app = ScapyterApp()
+    run(app.cpa)
+    assert app.cpa.message.visible
+    assert app.cpa.message.alert_type == "danger"
+    assert "Load a trace file" in app.cpa.message.object
+
+
+def test_trace_viewer_overlay_then_stacked(aes_file):
+    app = ScapyterApp(aes_file)
+    viewer = app.viewer
+    viewer.first_trace.value = 5
+    viewer.trace_count.value = 8
+    viewer.ranges.sample_start.value = 10
+    viewer.ranges.sample_end.value = 50
+    viewer._on_plot()
+
+    assert not viewer.message.visible
+    assert len(viewer.lines.source.data["xs"]) == 8
+    assert viewer.lines.source.data["xs"][0][0] == 10
+
+    viewer.mode.value = "stacked"  # re-draws without re-reading
+    fig = viewer.plot.object
+    assert set(fig.yaxis.major_label_overrides.values()) == {str(i) for i in range(5, 13)}
+
+
+def test_trace_viewer_clamps_to_file_end_and_rejects_bad_range(aes_file):
+    viewer = ScapyterApp(aes_file).viewer
+    viewer.first_trace.value = 595
+    viewer.trace_count.value = 50
+    viewer._on_plot()
+    assert len(viewer.lines.source.data["xs"]) == 5
+
+    viewer.ranges.sample_end.value = 999
+    viewer._on_plot()
+    assert viewer.message.visible and viewer.message.alert_type == "danger"
+
+
+def test_cpa_tab_run_shows_key_and_details(aes_file):
+    app = ScapyterApp(aes_file)
+    tab = app.cpa
+    tab.byte_locations.value = [0, 3]
+    tab.known_key.value = KEY.hex()
+    run(tab)
+
+    assert not tab.message.visible, tab.message.object
+    assert tab.report.recovered_bytes == {0: KEY[0], 3: KEY[3]}
+    assert f"{KEY[0]:02X} ·· ·· {KEY[3]:02X}" in tab.results[0].object
+    assert "2/2 bytes match" in tab.results[0].object
+    assert tab.byte_select.options == [0, 3]
+    assert len(tab.detail) == 3
+
+    tab.byte_select.value = 3
+    assert "Byte 3" in tab.detail[0].object
+    assert not tab.run_button.disabled and tab.cancel_button.disabled
+
+
+def test_rank_table_columns(aes_file):
+    app = ScapyterApp(aes_file)
+    app.cpa.byte_locations.value = [1]
+    app.cpa.known_key.value = KEY.hex()
+    run(app.cpa)
+    table = rank_table(app.cpa.report)
+    assert list(table.columns) == ["byte", "#1", "#2", "#3", "margin", "known", "rank"]
+    assert table.loc[0, "rank"] == 0
+    assert table.loc[0, "#1"].startswith(f"{KEY[1]:02X}")
+
+
+def test_tvla_tab_run(tvla_file):
+    app = ScapyterApp(tvla_file)
+    tab = app.tvla
+    run(tab)
+    assert not tab.message.visible, tab.message.object
+    assert not tab.report.passed
+    assert "Leakage detected" in tab.results[0].object
+
+
+def test_invalid_fixed_value_is_reported(tvla_file):
+    tab = ScapyterApp(tvla_file).tvla
+    tab.fixed_value.value = "not hex"
+    run(tab)
+    assert tab.message.alert_type == "danger"
+    assert "hex" in tab.message.object
+    assert tab.report is None
+
+
+def test_cancel_stops_run(tvla_file):
+    tab = ScapyterApp(tvla_file).tvla
+
+    def run_then_cancel(config, on_progress):
+        on_progress(1, 10)
+        tab._on_cancel()
+        on_progress(2, 10)
+        raise AssertionError("should have been cancelled")
+
+    tab.run_analysis = run_then_cancel
+    run(tab)
+    assert tab.message.alert_type == "warning"
+    assert tab.message.object == "Cancelled."
+    assert tab.report is None
+    assert not tab.run_button.disabled
+
+
+def test_analysis_error_is_shown(tvla_file):
+    tab = ScapyterApp(tvla_file).tvla
+
+    def boom(config, on_progress):
+        raise RuntimeError("disk on fire")
+
+    tab.run_analysis = boom
+    run(tab)
+    assert tab.message.alert_type == "danger"
+    assert "disk on fire" in tab.message.object
+
+
+def test_save_and_load_config(aes_file, tvla_file):
+    app = ScapyterApp(aes_file)
+    tab = app.cpa
+    tab.byte_locations.value = [4, 2]
+    tab.ranges.sample_start.value = 5
+    tab.target.value = "InvSboxOutput"
+
+    saved = tab._config_file().getvalue()
+    config = CpaConfig.from_dict(json.loads(saved))
+    assert config.byte_locations == (2, 4)
+    assert config.trace_range is None  # whole file stays portable
+    assert config.sample_range.as_tuple == (5, 60)
+    assert tab.save_config.filename == "aes_cpa.json"
+
+    # load it into a fresh app pointing at another file: switches file too
+    other = ScapyterApp(tvla_file)
+    other.cpa.load_config.value = saved.encode()
+    assert other.cpa.message.alert_type == "success"
+    assert other.state.file_path == aes_file
+    assert other.cpa.byte_locations.value == [2, 4]
+    assert other.cpa.target.value == "InvSboxOutput"
+    assert other.cpa.ranges.sample_start.value == 5
+
+
+def test_loading_config_into_wrong_tab_is_rejected(aes_file):
+    app = ScapyterApp(aes_file)
+    app.tvla.load_config.value = CpaConfig(file_path=aes_file).to_json().encode()
+    assert app.tvla.message.alert_type == "danger"
+    assert "CPA tab" in app.tvla.message.object
+
+
+def test_export_notebook(tvla_file):
+    tab = ScapyterApp(tvla_file).tvla
+    tab.threshold.value = 6.0
+    data = tab._notebook_file().getvalue()
+    notebook = nbformat.reads(data.decode(), as_version=4)
+    nbformat.validate(notebook)
+    assert "threshold = 6.0" in "".join(c.source for c in notebook.cells)
+    assert tab.export_notebook.filename == "tvla_tvla.ipynb"
+
+
+def test_tvla_group_field_follows_file(aes_file, tvla_file):
+    app = ScapyterApp(aes_file)
+    assert app.tvla.group_field.options == ["key", "plaintext"]
+    assert app.tvla.group_field.value == "plaintext"
+    app.project.path_input.value = tvla_file
+    app.project._on_load()
+    assert app.tvla.group_field.options == ["plaintext"]
+
+
+def test_cpa_refuses_runs_that_need_too_much_memory(aes_file, monkeypatch):
+    from scapyter.application import memory
+
+
+    monkeypatch.setattr(memory, "memory_limit", lambda: int(4.5 * 2**20))  # 60 samples ~6.4 MB, 30 ~3.2 MB
+    tab = ScapyterApp(aes_file).cpa
+    tab._update_memory_note()
+    assert tab.memory_note.object.startswith("⚠️")
+    run(tab)
+    assert tab.message.alert_type == "danger"
+    assert "test fewer key guesses" in tab.message.object
+
+    tab.ranges.sample_end.value = 30  # halve the samples
+    assert not tab.memory_note.object.startswith("⚠️")
+    run(tab)
+    assert tab.report is not None
+
+
+def test_key_guesses_input_flows_into_config(aes_file):
+    tab = ScapyterApp(aes_file).cpa
+    tab.known_key.value = KEY.hex()
+    tab.key_guesses.value = "known+3"
+    config = tab.config_from_widgets()
+    assert config.key_guesses == "known+3"
+    assert len(config.guesses_for(0)) == 4
+
+    tab.key_guesses.value = "bogus"
+    run(tab)
+    assert "Cannot read key guess" in tab.message.object
+
+    other = ScapyterApp(aes_file).cpa
+    other.load_config.value = config.to_json().encode()
+    assert other.key_guesses.value == "known+3"

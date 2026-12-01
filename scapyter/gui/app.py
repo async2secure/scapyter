@@ -1,0 +1,1338 @@
+"""scapyter GUI: one app for students (forms) and researchers (notebooks).
+
+Run it standalone::
+
+    scapyter-gui traces.h5          # opens a browser tab
+
+or inside Jupyter::
+
+    import panel as pn
+    pn.extension()
+    from scapyter.gui import ScapyterApp
+    app = ScapyterApp("traces.h5")
+    app                             # display the GUI in the notebook
+    app.cpa.report                  # ...and grab the last result as Python
+
+Every analysis tab can save its configuration as JSON and export an
+equivalent notebook of plain scapyter code ("Open as notebook").
+"""
+
+import argparse
+import asyncio
+import io
+import threading
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import panel as pn
+import param
+
+from scapyter.application import memory
+from scapyter.application.analysis_runner import (
+    ChosenReport,
+    CpaReport,
+    KeyRecoveryReport,
+    TvlaReport,
+    detect_chosen_groups,
+    estimate_memory,
+    run_chosen,
+    run_cpa,
+    run_tvla,
+)
+from scapyter.application.chosen_modes import CHOSEN_MODES
+from scapyter.application.config import (
+    DATA_SOURCES,
+    LEAKAGE_FUNCTIONS,
+    TARGETS,
+    AnalysisConfig,
+    ChosenConfig,
+    ChosenGroup,
+    CpaConfig,
+    TvlaConfig,
+    config_from_json,
+)
+from scapyter.application.notebook_export import config_to_notebook, notebook_to_bytes
+from scapyter.domain.analysis.correlation.key_ranking import ranked_candidates
+from scapyter.domain.progress import AnalysisCancelled
+from scapyter.domain.value_object import Range
+from scapyter.gui.plotting import (
+    RangeSelector,
+    correlation_figure,
+    peak_correlation_figure,
+    trace_figure,
+    tvla_figure,
+)
+from scapyter.gui.recent_files import add_recent, load_recent
+from scapyter.gui.trace_source import FileTraceSource
+from scapyter.infrastructure.h5.readers.h5_project_file_reader import H5ProjectFileReader
+
+MAX_VIEW_TRACES = 200
+# Previews up to this many values (traces x samples) are read into memory;
+# larger ones are read from the file on demand as the user zooms.
+PREVIEW_IN_MEMORY_VALUES = 20_000_000
+PROGRESS_POLL_MS = 200
+
+
+# ---------------------------------------------------------------------- #
+# Shared state: the currently loaded project file
+# ---------------------------------------------------------------------- #
+class ProjectState(param.Parameterized):
+    file_path = param.String(default="")
+    trace_count = param.Integer(default=0)
+    sample_count = param.Integer(default=0)
+    metadata_fields = param.List(default=[])
+    is_raw = param.Boolean(default=False)
+    horiz_interval = param.Number(default=None, allow_None=True)
+
+    @property
+    def loaded(self) -> bool:
+        return bool(self.file_path)
+
+    def load(self, file_path: str) -> None:
+        file_path = str(Path(file_path).expanduser())
+        with H5ProjectFileReader(file_path) as reader:
+            fields = reader.metadata_names  # no trace read: records can be huge
+            info = dict(
+                trace_count=reader.trace_count,
+                sample_count=reader.sample_count,
+                metadata_fields=fields,
+                is_raw=reader.is_raw,
+                horiz_interval=reader.horiz_interval,
+            )
+        # file_path last, so watchers see the other values already updated
+        self.param.update(**info, file_path=file_path)
+
+    def stored_key(self) -> bytes | None:
+        """The ``key`` metadata of the first trace, if the file records it."""
+        if not self.loaded or "key" not in self.metadata_fields:
+            return None
+        with H5ProjectFileReader(self.file_path) as reader:
+            key = np.asarray(reader.get_metadata("key", Range(0, 1))[0], dtype=np.uint8)
+        return key.tobytes()
+
+    def describe(self) -> str:
+        if not self.loaded:
+            return "No file loaded."
+        parts = [
+            f"**{Path(self.file_path).name}**",
+            f"{self.trace_count:,} traces × {self.sample_count:,} samples",
+            "metadata: " + (", ".join(f"`{f}`" for f in self.metadata_fields) or "none"),
+            "raw int16 → volts" if self.is_raw else "float traces",
+        ]
+        if self.horiz_interval:
+            parts.append(f"sample period {self.horiz_interval:g} s")
+        return " · ".join(parts)
+
+
+TRACE_SUFFIXES = {".h5", ".hdf5", ".he5", ".sx"}
+
+
+class FolderBrowser(pn.viewable.Viewer):
+    """Click a folder to open it, click a trace file to load it."""
+
+    def __init__(self, on_pick, **params):
+        super().__init__(**params)
+        self._on_pick = on_pick
+        self.folder = Path.cwd()
+        self.location = pn.widgets.TextInput(label="Folder", sizing_mode="stretch_width")
+        self.up_button = pn.widgets.Button(label="⬆ Up", width=80, align="end")
+        self.show_all = pn.widgets.Checkbox(label="Show all files", value=False, align="end")
+        # MultiSelect (not Select) so nothing is pre-selected and every click is a change
+        self.entries = pn.widgets.MultiSelect(options={}, size=12, sizing_mode="stretch_width")
+        self.message = pn.pane.Markdown(margin=(0, 10))
+        self._listing = False
+
+        self.location.param.watch(lambda e: self.open_folder(self.location.value), "enter_pressed")
+        self.up_button.on_click(lambda e: self.open_folder(self.folder.parent))
+        self.show_all.param.watch(lambda e: self.open_folder(self.folder), "value")
+        self.entries.param.watch(self._on_entry, "value")
+        self.open_folder(self.folder)
+
+    def open_folder(self, folder) -> None:
+        folder = Path(folder).expanduser()
+        if folder.is_file():
+            folder = folder.parent
+        try:
+            children = sorted(folder.resolve().iterdir(), key=lambda p: p.name.lower())
+        except OSError as exc:
+            self.message.object = f"⚠️ Cannot open `{folder}`: {exc.strerror or exc}"
+            self.location.value = str(self.folder)
+            return
+
+        self.folder = folder.resolve()
+        dirs = [c for c in children if c.is_dir() and not c.name.startswith(".")]
+        files = [
+            c
+            for c in children
+            if c.is_file()
+            and not c.name.startswith(".")
+            and (self.show_all.value or c.suffix.lower() in TRACE_SUFFIXES)
+        ]
+        options = {f"📁 {d.name}/": str(d) for d in dirs}
+        options |= {f"📄 {f.name}": str(f) for f in files}
+
+        self._listing = True
+        try:
+            self.location.value = str(self.folder)
+            self.entries.options = options
+            self.entries.value = []
+        finally:
+            self._listing = False
+        self.message.object = (
+            "" if files else "_No trace files here. Tick “Show all files” to see everything._"
+        )
+
+    def _on_entry(self, event) -> None:
+        if self._listing or not event.new:
+            return
+        picked = [v for v in event.new if v not in (event.old or [])] or event.new
+        path = Path(picked[-1])
+        if path.is_dir():
+            self.open_folder(path)
+            return
+        self._listing = True
+        try:
+            self.entries.value = []
+        finally:
+            self._listing = False
+        self._on_pick(str(path))
+
+    def __panel__(self):
+        return pn.Column(
+            pn.Row(self.up_button, self.location, self.show_all, sizing_mode="stretch_width"),
+            self.entries,
+            self.message,
+            sizing_mode="stretch_width",
+        )
+
+
+class ProjectPanel(pn.viewable.Viewer):
+    """Choose the trace file: type a path, pick a recent file, or browse."""
+
+    def __init__(self, state: ProjectState, **params):
+        super().__init__(**params)
+        self.state = state
+        self.path_input = pn.widgets.TextInput(
+            label="Trace file (.h5)",
+            placeholder="/path/to/traces.h5",
+            value=state.file_path,
+            sizing_mode="stretch_width",
+        )
+        self.load_button = pn.widgets.Button(label="Load", color="primary", align="end", width=100)
+        self.browse_button = pn.widgets.Button(label="Browse…", align="end", width=100)
+        self.recent = pn.widgets.Select(label="Recent", options=[], width=260, align="end")
+        self.browser = FolderBrowser(on_pick=self.load)
+        self.close_browser = pn.widgets.Button(label="Close", width=100)
+        self.browser_panel = pn.Column(
+            self.browser,
+            self.close_browser,
+            visible=False,
+            sizing_mode="stretch_width",
+        )
+        self.info = pn.pane.Markdown(state.describe(), sizing_mode="stretch_width")
+        self.error = pn.pane.Alert(alert_type="danger", visible=False, sizing_mode="stretch_width")
+
+        self.load_button.on_click(self._on_load)
+        self.path_input.param.watch(self._on_load, "enter_pressed")
+        self.browse_button.on_click(self._toggle_browser)
+        self.close_browser.on_click(self._toggle_browser)
+        self.recent.param.watch(self._on_recent, "value")
+        # Reflect loads from anywhere (e.g. loading a config switches files)
+        state.param.watch(self._on_state_file, "file_path")
+        self._refresh_recent(load_recent())
+
+    def load(self, path: str) -> bool:
+        try:
+            self.state.load(path.strip())
+        except Exception as exc:  # show any reader error to the user
+            self.error.object = f"Could not load file: {exc}"
+            self.error.visible = True
+            return False
+        return True
+
+    def _on_load(self, event=None) -> None:
+        self.load(self.path_input.value)
+
+    def _on_state_file(self, event=None) -> None:
+        self.error.visible = False
+        self.path_input.value = self.state.file_path
+        self.info.object = self.state.describe()
+        self.browser_panel.visible = False
+        self._refresh_recent(add_recent(self.state.file_path))
+
+    def _refresh_recent(self, paths: list[str]) -> None:
+        self._updating_recent = True
+        try:
+            self.recent.options = {"": ""} | {_short_path(p): p for p in paths}
+            self.recent.value = ""
+        finally:
+            self._updating_recent = False
+        self.recent.disabled = not paths
+
+    def _on_recent(self, event) -> None:
+        if getattr(self, "_updating_recent", False) or not event.new:
+            return
+        self.load(event.new)
+
+    def _toggle_browser(self, event=None) -> None:
+        showing = not self.browser_panel.visible
+        if showing:
+            typed = Path(self.path_input.value.strip() or ".").expanduser()
+            folder = typed if typed.is_dir() else typed.parent
+            if folder.is_dir():
+                self.browser.open_folder(folder)
+        self.browser_panel.visible = showing
+
+    def __panel__(self):
+        return pn.Column(
+            pn.Row(
+                self.path_input,
+                self.load_button,
+                self.browse_button,
+                self.recent,
+                sizing_mode="stretch_width",
+            ),
+            self.browser_panel,
+            self.info,
+            self.error,
+            sizing_mode="stretch_width",
+        )
+
+
+def _short_path(path: str, keep: int = 2) -> str:
+    parts = Path(path).parts
+    return path if len(parts) <= keep + 1 else str(Path("…", *parts[-keep:]))
+
+
+def _require_file(state: ProjectState) -> None:
+    if not state.loaded:
+        raise ValueError("Load a trace file first.")
+
+
+# ---------------------------------------------------------------------- #
+# Range widgets shared by the viewer and the analyses
+# ---------------------------------------------------------------------- #
+class RangeInputs:
+    def __init__(self, state: ProjectState, with_traces: bool = True):
+        self.state = state
+        self.trace_start = pn.widgets.IntInput(label="First trace", value=0, start=0, width=110)
+        self.trace_end = pn.widgets.IntInput(label="End trace", value=0, start=0, width=110)
+        self.sample_start = pn.widgets.IntInput(label="First sample", value=0, start=0, width=110)
+        self.sample_end = pn.widgets.IntInput(label="End sample", value=0, start=0, width=110)
+        self.with_traces = with_traces
+        state.param.watch(self._on_file, "file_path")
+        if state.loaded:
+            self._on_file()
+
+    def _on_file(self, event=None) -> None:
+        self.trace_start.value = 0
+        self.trace_end.value = self.state.trace_count
+        self.sample_start.value = 0
+        self.sample_end.value = self.state.sample_count
+
+    def ranges(self) -> tuple[Range | None, Range | None]:
+        """Ranges for a config; None where the whole file is selected."""
+        trace = Range(self.trace_start.value, self.trace_end.value)
+        sample = Range(self.sample_start.value, self.sample_end.value)
+        full_trace = trace == Range(0, self.state.trace_count)
+        full_sample = sample == Range(0, self.state.sample_count)
+        return (None if full_trace else trace), (None if full_sample else sample)
+
+    def apply(self, trace_range: Range | None, sample_range: Range | None) -> None:
+        trace_range = trace_range or Range(0, self.state.trace_count)
+        sample_range = sample_range or Range(0, self.state.sample_count)
+        self.trace_start.value, self.trace_end.value = trace_range.as_tuple
+        self.sample_start.value, self.sample_end.value = sample_range.as_tuple
+
+    def row(self):
+        widgets = [self.sample_start, self.sample_end]
+        if self.with_traces:
+            widgets = [self.trace_start, self.trace_end, *widgets]
+        return pn.Row(*widgets)
+
+
+KEY_GUESS_HELP = (
+    "all = every value 0x00-0xFF · known = only the correct byte · "
+    "known+20 = correct byte + 20 others · or values/ranges, e.g. 0x00-0x0F, 0x2B"
+)
+
+
+def key_guess_input() -> pn.widgets.TextInput:
+    return pn.widgets.TextInput(
+        label="Key guesses",
+        value="all",
+        placeholder="all",
+        description=KEY_GUESS_HELP,
+        width=200,
+    )
+
+
+class KeyInput:
+    """Hex key text box with a button that fills it from the file's ``key`` metadata."""
+
+    def __init__(self, state: ProjectState, label: str, width: int = 300):
+        self.state = state
+        self.text = pn.widgets.TextInput(label=label, placeholder="optional, hex", width=width)
+        self.from_file = pn.widgets.Button(label="From file", width=90, align="end")
+        self.from_file.on_click(self._fill)
+        state.param.watch(self._on_fields, "metadata_fields")
+        self._on_fields()
+
+    def _on_fields(self, event=None) -> None:
+        self.from_file.disabled = "key" not in self.state.metadata_fields
+
+    def _fill(self, event=None) -> None:
+        key = self.state.stored_key()
+        if key is not None:
+            self.text.value = key.hex()
+
+    @property
+    def value(self) -> str | None:
+        return self.text.value.strip() or None
+
+    @value.setter
+    def value(self, text: str | None) -> None:
+        self.text.value = text or ""
+
+    def row(self):
+        return pn.Row(self.text, self.from_file, margin=0)
+
+
+# ---------------------------------------------------------------------- #
+# Trace viewer
+# ---------------------------------------------------------------------- #
+class TracePreview(pn.viewable.Viewer):
+    """Overlay or stack a few traces; zoom with the wheel or box zoom.
+
+    With ``select=None`` (the Traces tab) the sample boxes choose which part
+    of the traces to read. With ``select`` set to an analysis tab's
+    ``RangeInputs``, whole traces are shown and the analysis sample range is
+    a shaded band: drag on the plot to draw it, drag its edges to adjust it.
+    The band and the First/End sample boxes stay in sync both ways.
+    """
+
+    def __init__(self, state: ProjectState, select: "RangeInputs | None" = None, **params):
+        super().__init__(**params)
+        self.state = state
+        self.select = select
+        self.ranges = RangeInputs(state, with_traces=False) if select is None else None
+        self.first_trace = pn.widgets.IntInput(label="First trace", value=0, start=0, width=110)
+        self.trace_count = pn.widgets.IntInput(
+            label="Number of traces", value=10, start=1, end=MAX_VIEW_TRACES, width=130
+        )
+        self.mode = pn.widgets.RadioButtonGroup(
+            label="Mode", options={"Overlay": "overlay", "Stacked": "stacked"}, value="overlay"
+        )
+        self.show_mean = pn.widgets.Checkbox(label="Show mean (overlay)", value=False)
+        self.plot_button = pn.widgets.Button(label="Plot", color="primary", width=100)
+        self.whole_button = pn.widgets.Button(label="Select all samples", width=150)
+        self.message = pn.pane.Alert(visible=False, sizing_mode="stretch_width")
+        self.plot = pn.pane.Bokeh(
+            sizing_mode="stretch_width", min_height=500 if select is None else 380
+        )
+        self.lines = None
+        self.selector: RangeSelector | None = None
+
+        self._traces = None  # array, or None when reading from the file
+        self._file_sources: dict[bool, FileTraceSource] = {}
+        self._indices: list[int] = []
+        self._sample_start = 0
+        self.long_note = pn.pane.Markdown(margin=(0, 10))
+
+        self.plot_button.on_click(self._on_plot)
+        self.whole_button.on_click(self._select_all)
+        # Changing the look only re-draws, it doesn't re-read the file
+        self.mode.param.watch(self._redraw, "value")
+        self.show_mean.param.watch(self._redraw, "value")
+        if select is not None:
+            select.sample_start.param.watch(self._on_boxes, "value")
+            select.sample_end.param.watch(self._on_boxes, "value")
+        # Show the first traces as soon as a file is loaded
+        state.param.watch(self._on_plot, "file_path")
+        if state.loaded:
+            self._on_plot()
+
+    # -- reading --------------------------------------------------------- #
+    def _read_window(self) -> Range:
+        if self.select is not None:
+            return Range(0, self.state.sample_count)
+        _, sample_range = self.ranges.ranges()
+        sample_range = sample_range or Range(0, self.state.sample_count)
+        if not sample_range.is_valid or sample_range.end > self.state.sample_count:
+            raise ValueError(f"Invalid sample range {sample_range.as_tuple}.")
+        return sample_range
+
+    def _on_plot(self, event=None) -> None:
+        try:
+            _require_file(self.state)
+            first = self.first_trace.value
+            last = min(first + self.trace_count.value, self.state.trace_count)
+            if first >= last:
+                raise ValueError(f"First trace must be below {self.state.trace_count}.")
+            sample_range = self._read_window()
+            trace_range = Range(first, last)
+            in_memory = trace_range.count * sample_range.count <= PREVIEW_IN_MEMORY_VALUES
+            if in_memory:
+                with H5ProjectFileReader(self.state.file_path) as reader:
+                    traces = np.asarray(
+                        reader.get_batch(trace_range, sample_range=sample_range).traces
+                    )
+        except Exception as exc:
+            self._show_message(str(exc), "danger")
+            return
+
+        self.message.visible = False
+        self._indices = list(range(first, last))
+        self._sample_start = sample_range.start
+        if in_memory:
+            self._traces = traces
+            self._file_sources = {}
+            self.long_note.object = ""
+        else:
+            self._traces = None
+            self._file_sources = {
+                with_mean: FileTraceSource(
+                    self.state.file_path, trace_range, sample_range, with_mean=with_mean
+                )
+                for with_mean in (False, True)
+            }
+            self.long_note.object = (
+                f"Long record ({sample_range.count:,} samples): showing the min/max "
+                "envelope; zoom in to read full detail from the file."
+            )
+        self._redraw()
+
+    # -- drawing --------------------------------------------------------- #
+    def _redraw(self, event=None) -> None:
+        if self._traces is not None:
+            data = self._traces
+        elif self._file_sources:
+            data = self._file_sources[self.show_mean.value and self.mode.value == "overlay"]
+        else:
+            return
+        y_label = "Volts" if self.state.is_raw else "Amplitude"
+        fig, self.lines = trace_figure(
+            data,
+            self._indices,
+            self._sample_start,
+            mode=self.mode.value,
+            show_mean=self.show_mean.value,
+            y_label=y_label,
+            height=500 if self.select is None else 380,
+        )
+        self.selector = None
+        if self.select is not None:
+            start, end = self._selected_samples()
+            self.selector = RangeSelector(fig, self.lines.renderer, start, end)
+            self.selector.on_change(self._on_band)
+        self.plot.object = fig
+
+    # -- selection ------------------------------------------------------- #
+    def _selected_samples(self) -> tuple[int, int]:
+        start, end = self.select.sample_start.value, self.select.sample_end.value
+        if end <= start:
+            start, end = 0, self.state.sample_count
+        return start, end
+
+    def _on_band(self, start: int, end: int) -> None:
+        self.select.sample_start.value = start
+        self.select.sample_end.value = end
+
+    def _on_boxes(self, event=None) -> None:
+        if self.selector is not None:
+            self.selector.set(*self._selected_samples())
+
+    def _select_all(self, event=None) -> None:
+        if self.select is not None:
+            self.select.sample_start.value = 0
+            self.select.sample_end.value = self.state.sample_count
+
+    def _show_message(self, text: str, kind: str) -> None:
+        self.message.object = text
+        self.message.alert_type = kind
+        self.message.visible = True
+
+    def controls(self):
+        widgets = [self.first_trace, self.trace_count]
+        if self.ranges is not None:
+            widgets.append(self.ranges.row())
+        widgets += [pn.Column(self.mode, self.show_mean), self.plot_button]
+        if self.select is not None:
+            widgets.append(self.whole_button)
+        return pn.FlexBox(*widgets, align_items="flex-end", sizing_mode="stretch_width")
+
+    def __panel__(self):
+        help_text = (
+            "Overlay traces to see noise and smearing, or stack them to follow "
+            "shifts from trace to trace. Scroll to zoom the time axis, drag to "
+            "box-zoom, use the toolbar to pan or reset."
+            if self.select is None
+            else "**Drag on the plot to select the samples to analyse**; drag the edges "
+            "of the orange band to adjust it. Scroll to zoom, or pick another tool "
+            "(pan, box zoom) from the toolbar."
+        )
+        return pn.Column(
+            pn.pane.Markdown(help_text),
+            self.controls(),
+            self.message,
+            self.long_note,
+            self.plot,
+            sizing_mode="stretch_width",
+        )
+
+
+class TraceViewer(TracePreview):
+    """The Traces tab: browse traces without an analysis range."""
+
+    def __init__(self, state: ProjectState, **params):
+        super().__init__(state, select=None, **params)
+
+
+# ---------------------------------------------------------------------- #
+# Analysis tabs
+# ---------------------------------------------------------------------- #
+class AnalysisTab(pn.viewable.Viewer):
+    """Common run/cancel/progress, config save/load and notebook export."""
+
+    analysis_name = ""
+    config_type: type[AnalysisConfig] = AnalysisConfig
+
+    def __init__(self, state: ProjectState, **params):
+        super().__init__(**params)
+        self.state = state
+        self.report = None  # last successful report, for notebook users
+
+        self.ranges = RangeInputs(state)
+        self.preview = TracePreview(state, select=self.ranges)
+        self.batch_size = pn.widgets.IntInput(label="Batch size", value=200, start=1, width=110)
+
+        self.run_button = pn.widgets.Button(label="Run", color="primary", width=100)
+        self.cancel_button = pn.widgets.Button(label="Cancel", disabled=True, width=100)
+        self.progress = pn.indicators.Progress(
+            value=0, max=1000, visible=False, sizing_mode="stretch_width", bar_color="primary"
+        )
+        self.message = pn.pane.Alert(visible=False, sizing_mode="stretch_width")
+
+        self.save_config = pn.widgets.FileDownload(
+            callback=self._config_file,
+            filename=f"{self.analysis_name}.json",
+            label="Save config",
+            color="light",
+            width=160,
+        )
+        self.export_notebook = pn.widgets.FileDownload(
+            callback=self._notebook_file,
+            filename=f"{self.analysis_name}.ipynb",
+            label="Open as notebook",
+            color="light",
+            width=160,
+        )
+        self.load_config = pn.widgets.FileInput(
+            label="Load config", accept=".json", multiple=False, width=240
+        )
+
+        self.results = pn.Column(sizing_mode="stretch_width")
+
+        self._cancel = threading.Event()
+        self._fraction = 0.0
+        self._poller = None
+
+        self.memory_note = pn.pane.Markdown(margin=(0, 10))
+        for widget in [
+            self.ranges.trace_start,
+            self.ranges.trace_end,
+            self.ranges.sample_start,
+            self.ranges.sample_end,
+            self.batch_size,
+            *self.memory_widgets(),
+        ]:
+            widget.param.watch(self._update_memory_note, "value")
+        state.param.watch(self._update_memory_note, "file_path")
+
+        self.run_button.on_click(self._on_run)
+        self.cancel_button.on_click(self._on_cancel)
+        self.load_config.param.watch(self._on_config_upload, "value")
+
+    # -- to implement ---------------------------------------------------- #
+    def build_config(self, **common) -> AnalysisConfig:
+        raise NotImplementedError
+
+    def apply_config(self, config: AnalysisConfig) -> None:
+        raise NotImplementedError
+
+    def run_analysis(self, config, on_progress):
+        raise NotImplementedError
+
+    def show_report(self, report) -> None:
+        raise NotImplementedError
+
+    def option_widgets(self) -> list:
+        raise NotImplementedError
+
+    # -- config ---------------------------------------------------------- #
+    def _build_from_widgets(self) -> AnalysisConfig:
+        _require_file(self.state)
+        trace_range, sample_range = self.ranges.ranges()
+        config = self.build_config(
+            file_path=self.state.file_path,
+            trace_range=trace_range,
+            sample_range=sample_range,
+            batch_size=self.batch_size.value,
+        )
+        config.resolve_ranges(self.state.trace_count, self.state.sample_count)
+        return config
+
+    def config_from_widgets(self) -> AnalysisConfig:
+        config = self._build_from_widgets()
+        needed = estimate_memory(config, self.state.trace_count, self.state.sample_count).total
+        limit = memory.memory_limit()
+        if needed > limit:
+            raise ValueError(
+                f"This run needs about {memory.format_bytes(needed)} of memory but only "
+                f"{memory.format_bytes(limit)} can be used. {self.memory_advice()}"
+            )
+        return config
+
+    def memory_advice(self) -> str:
+        return "Select a narrower sample range on the traces above."
+
+    def memory_widgets(self) -> list:
+        """Widgets whose values change the memory a run needs."""
+        return []
+
+    def _update_memory_note(self, event=None) -> None:
+        try:
+            config = self._build_from_widgets()
+            estimate = estimate_memory(config, self.state.trace_count, self.state.sample_count)
+        except Exception:
+            self.memory_note.object = ""
+            return
+        limit = memory.memory_limit()
+        samples = config.resolve_ranges(self.state.trace_count, self.state.sample_count).sample_count
+        batch = memory.fit_batch_size(config.batch_size, samples)
+        text = f"Memory ≈ {memory.format_bytes(estimate.total)} (limit {memory.format_bytes(limit)})"
+        if batch < config.batch_size:
+            text += f" · long traces: reading {batch} trace(s) per batch"
+        if estimate.total > limit:
+            text = "⚠️ " + text + " — too much. " + self.memory_advice()
+        self.memory_note.object = text
+
+    def set_config(self, config: AnalysisConfig) -> None:
+        """Fill the form from a config, loading its trace file if needed."""
+        if not isinstance(config, self.config_type):
+            raise ValueError(
+                f"This is a {config.ANALYSIS} config; open it in the "
+                f"{config.ANALYSIS.upper()} tab."
+            )
+        if config.file_path != self.state.file_path:
+            self.state.load(config.file_path)
+        self.ranges.apply(config.trace_range, config.sample_range)
+        self.batch_size.value = config.batch_size
+        self.apply_config(config)
+
+    def _on_config_upload(self, event) -> None:
+        if not event.new:
+            return
+        try:
+            self.set_config(config_from_json(event.new.decode()))
+        except Exception as exc:
+            self._show_message(f"Could not load config: {exc}", "danger")
+        else:
+            self._show_message("Config loaded.", "success")
+
+    def _download_name(self, suffix: str) -> str:
+        stem = Path(self.state.file_path).stem or "scapyter"
+        return f"{stem}_{self.analysis_name}.{suffix}"
+
+    def _config_file(self):
+        try:
+            config = self.config_from_widgets()
+        except ValueError as exc:
+            self._show_message(str(exc), "danger")
+            raise
+        self.save_config.filename = self._download_name("json")
+        return io.StringIO(config.to_json() + "\n")
+
+    def _notebook_file(self):
+        try:
+            config = self.config_from_widgets()
+        except ValueError as exc:
+            self._show_message(str(exc), "danger")
+            raise
+        self.export_notebook.filename = self._download_name("ipynb")
+        return io.BytesIO(notebook_to_bytes(config_to_notebook(config)))
+
+    # -- running --------------------------------------------------------- #
+    def _on_progress(self, done: int, total: int) -> None:
+        # Called from the worker thread; only touches plain attributes.
+        if self._cancel.is_set():
+            raise AnalysisCancelled()
+        self._fraction = done / total if total else 1.0
+
+    def _sync_progress(self) -> None:
+        self.progress.value = int(self._fraction * self.progress.max)
+
+    def _on_cancel(self, event=None) -> None:
+        self._cancel.set()
+        self.cancel_button.disabled = True
+
+    def _set_running(self, running: bool) -> None:
+        self.run_button.disabled = running
+        self.cancel_button.disabled = not running
+        self.progress.visible = running
+        if running:
+            self.progress.value = 0
+
+    async def _on_run(self, event=None) -> None:
+        try:
+            config = self.config_from_widgets()
+        except ValueError as exc:
+            self._show_message(str(exc), "danger")
+            return
+
+        self._cancel.clear()
+        self._fraction = 0.0
+        self._set_running(True)
+        self._show_message(f"Running {self.analysis_name.upper()}…", "info")
+        self.results.clear()
+        try:
+            self._poller = pn.state.add_periodic_callback(self._sync_progress, PROGRESS_POLL_MS)
+        except Exception:
+            self._poller = None
+
+        try:
+            report = await asyncio.to_thread(self.run_analysis, config, self._on_progress)
+        except AnalysisCancelled:
+            self._show_message("Cancelled.", "warning")
+        except Exception as exc:
+            self._show_message(f"{type(exc).__name__}: {exc}", "danger")
+        else:
+            self.report = report
+            self.message.visible = False
+            self.show_report(report)
+        finally:
+            if self._poller is not None:
+                self._poller.stop()
+                self._poller = None
+            self._set_running(False)
+
+    def _show_message(self, text: str, kind: str) -> None:
+        self.message.object = text
+        self.message.alert_type = kind
+        self.message.visible = True
+
+    def extra_sections(self) -> list:
+        """Tab-specific sections shown between the options and Run."""
+        return []
+
+    def __panel__(self):
+        return pn.Column(
+            pn.Card(
+                self.preview,
+                title="Traces: select the sample range",
+                collapsible=True,
+                sizing_mode="stretch_width",
+            ),
+            pn.FlexBox(self.ranges.row(), self.batch_size, sizing_mode="stretch_width"),
+            pn.FlexBox(*self.option_widgets(), sizing_mode="stretch_width"),
+            *self.extra_sections(),
+            pn.Row(
+                self.run_button,
+                self.cancel_button,
+                pn.Spacer(width=20),
+                self.save_config,
+                self.export_notebook,
+                self.load_config,
+                align="end",
+            ),
+            self.memory_note,
+            self.progress,
+            self.message,
+            self.results,
+            sizing_mode="stretch_width",
+        )
+
+
+class TvlaTab(AnalysisTab):
+    analysis_name = "tvla"
+    config_type = TvlaConfig
+
+    def __init__(self, state: ProjectState, **params):
+        self.group_field = pn.widgets.Select(label="Group by", options=["plaintext"], width=150)
+        self.fixed_value = pn.widgets.TextInput(
+            label="Fixed value (hex)", placeholder="auto-detect", width=280
+        )
+        self.threshold = pn.widgets.FloatInput(label="|t| threshold", value=4.5, start=0.1, width=110)
+        super().__init__(state, **params)
+        state.param.watch(self._on_fields, "metadata_fields")
+        self._on_fields()
+
+    def _on_fields(self, event=None) -> None:
+        fields = self.state.metadata_fields or ["plaintext"]
+        self.group_field.options = fields
+        if self.group_field.value not in fields:
+            self.group_field.value = "plaintext" if "plaintext" in fields else fields[0]
+
+    def option_widgets(self):
+        return [self.group_field, self.fixed_value, self.threshold]
+
+    def build_config(self, **common) -> TvlaConfig:
+        return TvlaConfig(
+            **common,
+            group_field=self.group_field.value,
+            fixed_value=self.fixed_value.value.strip() or None,
+            threshold=self.threshold.value,
+        )
+
+    def apply_config(self, config: TvlaConfig) -> None:
+        self.group_field.value = config.group_field
+        self.fixed_value.value = config.fixed_value or ""
+        self.threshold.value = config.threshold
+
+    def run_analysis(self, config, on_progress) -> TvlaReport:
+        return run_tvla(config, on_progress=on_progress)
+
+    def show_report(self, report: TvlaReport) -> None:
+        result = report.result
+        leaking = report.leaking_samples
+        verdict = (
+            "✅ **No leakage detected**"
+            if report.passed
+            else f"⚠️ **Leakage detected** at {len(leaking):,} samples (first at {leaking[0]})"
+        )
+        summary = pn.pane.Markdown(
+            f"{verdict} · max |t| = {report.max_abs_t:.2f} · threshold ±{report.config.threshold} · "
+            f"traces {result.trace_start}–{result.trace_end}"
+        )
+        fig, _ = tvla_figure(result.t_scores, result.sample_start, report.config.threshold)
+        self.results[:] = [summary, pn.pane.Bokeh(fig, sizing_mode="stretch_width")]
+
+
+class KeyRecoveryView:
+    """Recovered key, rank table and per-byte plots for CPA-style reports."""
+
+    def __init__(self):
+        self.byte_select = pn.widgets.Select(label="Show byte", options=[], width=120)
+        self.detail = pn.Column(sizing_mode="stretch_width")
+        self.report: KeyRecoveryReport | None = None
+        self.byte_select.param.watch(self._show_byte, "value")
+
+    def show(self, report: KeyRecoveryReport, extra_summary: str = "") -> list:
+        self.report = report
+        options = sorted(r.byte_index for r in report.results)
+        self.byte_select.options = options
+        if self.byte_select.value == options[0]:
+            self._show_byte()
+        else:
+            self.byte_select.value = options[0]
+        summary = key_summary(report) + (f"  \n{extra_summary}" if extra_summary else "")
+        return [
+            pn.pane.Markdown(summary),
+            pn.pane.DataFrame(rank_table(report), index=False, sizing_mode="stretch_width"),
+            self.byte_select,
+            self.detail,
+        ]
+
+    def _show_byte(self, event=None) -> None:
+        report = self.report
+        if report is None or self.byte_select.value is None:
+            return
+        result = report.result_for(self.byte_select.value)
+        key = report.expected_key
+        known = None if key is None else key[result.byte_index]
+        best = ranked_candidates(result)[0][0]
+
+        corr_fig, _ = correlation_figure(
+            result.corr_matrix,
+            list(result.key_candidates),
+            report.sample_start,
+            best_key=best,
+            known_key=known,
+        )
+        corr_fig.title.text = f"{report.score_label} vs sample"
+        corr_fig.yaxis.axis_label = report.score_label
+        peak_fig = peak_correlation_figure(
+            report.peak_correlations(result.byte_index),
+            list(result.key_candidates),
+            best_key=best,
+            known_key=known,
+        )
+        peak_fig.title.text = f"Peak {report.score_label} per key guess"
+        peak_fig.yaxis.axis_label = f"max {report.score_label}"
+        legend = "red = best guess" + (", green = known key" if known is not None else "")
+        self.detail[:] = [
+            pn.pane.Markdown(f"Byte {result.byte_index}: {legend}"),
+            pn.pane.Bokeh(corr_fig, sizing_mode="stretch_width"),
+            pn.pane.Bokeh(peak_fig, sizing_mode="stretch_width"),
+        ]
+
+
+def key_summary(report: KeyRecoveryReport) -> str:
+    recovered = report.recovered_bytes
+    key_hex = " ".join(f"{recovered[b]:02X}" if b in recovered else "··" for b in range(16))
+    text = f"**Recovered key:** `{key_hex}`"
+    ranks = report.known_key_ranks
+    if ranks is not None:
+        correct = sum(1 for r in ranks.values() if r == 0)
+        text += f" · {correct}/{len(ranks)} bytes match the known key"
+    return text
+
+
+def rank_table(report: KeyRecoveryReport, top_n: int = 3) -> pd.DataFrame:
+    key = report.expected_key
+    ranks = report.known_key_ranks
+    traces = {}
+    for group in getattr(report, "groups", ()):
+        for b in group.byte_locations:
+            traces[b] = f"{group.trace_range.start}–{group.trace_range.end}"
+    rows = []
+    for result in sorted(report.results, key=lambda r: r.byte_index):
+        ranked = ranked_candidates(result)
+        row = {"byte": result.byte_index}
+        if traces:
+            row["traces"] = traces.get(result.byte_index, "")
+        for i, (candidate, score) in enumerate(ranked[:top_n], start=1):
+            row[f"#{i}"] = f"{candidate:02X} ({score:.3f})"
+        if len(ranked) > 1 and ranked[1][1] > 0:
+            row["margin"] = round(ranked[0][1] / ranked[1][1], 3)
+        if key is not None:
+            row["known"] = f"{key[result.byte_index]:02X}"
+            row["rank"] = ranks[result.byte_index]
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+class CpaTab(AnalysisTab):
+    analysis_name = "cpa"
+    config_type = CpaConfig
+
+    def __init__(self, state: ProjectState, **params):
+        self.data_source = pn.widgets.Select(label="Known data", options=list(DATA_SOURCES), width=120)
+        self.target = pn.widgets.Select(label="Target", options=list(TARGETS), value="SboxOutput", width=230)
+        self.leakage_function = pn.widgets.Select(
+            label="Leakage model", options=list(LEAKAGE_FUNCTIONS), value="HammingWeight", width=150
+        )
+        self.byte_locations = pn.widgets.MultiChoice(
+            label="Key bytes",
+            options=list(range(16)),
+            value=list(range(16)),
+            width=330,
+        )
+        self.known_key = KeyInput(state, "Known key (hex)")
+        self.key_guesses = key_guess_input()
+        self.view = KeyRecoveryView()
+        super().__init__(state, **params)
+
+    # kept for tests and notebook users
+    @property
+    def byte_select(self):
+        return self.view.byte_select
+
+    @property
+    def detail(self):
+        return self.view.detail
+
+    def option_widgets(self):
+        return [
+            self.data_source,
+            self.target,
+            self.leakage_function,
+            self.byte_locations,
+            self.known_key.row(),
+            self.key_guesses,
+        ]
+
+    def memory_widgets(self):
+        return [self.byte_locations, self.key_guesses, self.known_key.text]
+
+    def memory_advice(self) -> str:
+        return (
+            "Select a narrower sample range on the traces above, attack fewer key "
+            "bytes, or test fewer key guesses."
+        )
+
+    def build_config(self, **common) -> CpaConfig:
+        return CpaConfig(
+            **common,
+            data_source=self.data_source.value,
+            target=self.target.value,
+            leakage_function=self.leakage_function.value,
+            byte_locations=tuple(sorted(self.byte_locations.value)),
+            known_key=self.known_key.value,
+            key_guesses=self.key_guesses.value.strip() or "all",
+        )
+
+    def apply_config(self, config: CpaConfig) -> None:
+        self.data_source.value = config.data_source
+        self.target.value = config.target
+        self.leakage_function.value = config.leakage_function
+        self.byte_locations.value = list(config.byte_locations)
+        self.known_key.value = config.known_key
+        self.key_guesses.value = config.key_guesses
+
+    def run_analysis(self, config, on_progress) -> CpaReport:
+        return run_cpa(config, on_progress=on_progress)
+
+    def show_report(self, report: CpaReport) -> None:
+        self.results[:] = self.view.show(report)
+
+
+def _parse_byte_list(text: str) -> tuple[int, ...]:
+    tokens = str(text).replace(",", " ").split()
+    try:
+        return tuple(int(token, 0) for token in tokens)
+    except ValueError:
+        raise ValueError(f"Bytes must be numbers 0-15 separated by spaces, got {text!r}") from None
+
+
+GROUP_COLUMNS = ["bytes", "first trace", "end trace"]
+
+
+class ChosenTab(AnalysisTab):
+    """Chosen-plaintext / chosen-ciphertext register attack.
+
+    The traces are split into blocks, each attacking the key bytes whose
+    inputs vary in it. Blocks are detected automatically when a file is
+    loaded or the mode changes, and can be edited in the table.
+    """
+
+    analysis_name = "chosen"
+    config_type = ChosenConfig
+
+    def __init__(self, state: ProjectState, **params):
+        self.mode = pn.widgets.Select(
+            label="Attack",
+            options={mode.label: name for name, mode in CHOSEN_MODES.items()},
+            value="chosen_plaintext",
+            width=380,
+        )
+        self.round_key = pn.widgets.TextInput(label="Round key", placeholder="hex", width=300)
+        self.known_key = KeyInput(state, "Known master key (hex)")
+        self.key_guesses = key_guess_input()
+        self.mode_note = pn.pane.Markdown(margin=(0, 10))
+        self.groups = pn.widgets.Tabulator(
+            pd.DataFrame(columns=GROUP_COLUMNS),
+            show_index=False,
+            selectable="checkbox",
+            height=260,
+            width=420,
+            layout="fit_columns",
+            editors={"bytes": "input", "first trace": "number", "end trace": "number"},
+        )
+        self.detect_button = pn.widgets.Button(label="Detect blocks", width=130)
+        self.add_button = pn.widgets.Button(label="Add group", width=110)
+        self.remove_button = pn.widgets.Button(label="Remove selected", width=140)
+        self.groups_note = pn.pane.Markdown(margin=(0, 10))
+        self.view = KeyRecoveryView()
+        self._groups_auto = True
+        self._setting_groups = False
+        super().__init__(state, **params)
+        self.batch_size.value = 100
+
+        self.mode.param.watch(self._on_mode, "value")
+        self.detect_button.on_click(lambda e: self.detect(force=True))
+        self.add_button.on_click(self._on_add)
+        self.remove_button.on_click(self._on_remove)
+        self.groups.param.watch(self._on_groups_edited, "value")
+        state.param.watch(lambda e: self.detect(), "file_path")
+        self._on_mode()
+
+    # -- mode ------------------------------------------------------------ #
+    def _on_mode(self, event=None) -> None:
+        mode = CHOSEN_MODES[self.mode.value]
+        self.round_key.visible = mode.needs_round_key
+        if mode.needs_round_key:
+            self.round_key.label = f"Round key {mode.round_key_name} (hex)"
+        self.mode_note.object = (
+            f"Uses the **{mode.data_source.value}**, recovers **{mode.recovers}**. "
+            "The known master key is only used to show ranks."
+        )
+        if event is not None:
+            self.detect()
+
+    # -- groups ---------------------------------------------------------- #
+    def _set_groups(self, groups: list[ChosenGroup]) -> None:
+        rows = [
+            {
+                "bytes": " ".join(str(b) for b in g.byte_locations),
+                "first trace": g.trace_range.start,
+                "end trace": g.trace_range.end,
+            }
+            for g in groups
+        ]
+        self._setting_groups = True
+        try:
+            self.groups.value = pd.DataFrame(rows, columns=GROUP_COLUMNS)
+        finally:
+            self._setting_groups = False
+
+    def _on_groups_edited(self, event) -> None:
+        if not self._setting_groups:
+            self._groups_auto = False
+
+    def table_groups(self) -> tuple[ChosenGroup, ...]:
+        groups = []
+        for _, row in self.groups.value.iterrows():
+            if str(row["bytes"]).strip() == "":
+                continue
+            groups.append(
+                ChosenGroup(
+                    byte_locations=_parse_byte_list(row["bytes"]),
+                    trace_range=Range(int(row["first trace"]), int(row["end trace"])),
+                )
+            )
+        return tuple(groups)
+
+    def detect(self, force: bool = False) -> None:
+        """Fill the table with detected blocks, unless the user edited it."""
+        if not self.state.loaded or not (force or self._groups_auto):
+            return
+        mode = CHOSEN_MODES[self.mode.value]
+        if mode.data_source.value not in self.state.metadata_fields:
+            self._set_groups([])
+            self.groups_note.object = f"⚠️ The file has no `{mode.data_source.value}` metadata."
+            return
+        try:
+            trace_range, _ = self.ranges.ranges()
+            with H5ProjectFileReader(self.state.file_path) as reader:
+                groups = detect_chosen_groups(
+                    reader, mode, trace_range or Range(0, self.state.trace_count)
+                )
+        except ValueError as exc:
+            self._set_groups([])
+            self.groups_note.object = f"⚠️ {exc} Add groups by hand."
+        else:
+            self._set_groups(groups)
+            bytes_found = sorted(b for g in groups for b in g.byte_locations)
+            self.groups_note.object = (
+                f"Detected {len(groups)} block(s) covering key bytes "
+                f"{', '.join(map(str, bytes_found))}. Edit the table to change them."
+            )
+        self._groups_auto = True
+
+    def _on_add(self, event=None) -> None:
+        table = self.groups.value
+        start = int(table["end trace"].max()) if len(table) else 0
+        start = min(start, max(self.state.trace_count - 1, 0))
+        row = {"bytes": "", "first trace": start, "end trace": self.state.trace_count}
+        self.groups.value = pd.concat([table, pd.DataFrame([row])], ignore_index=True)
+
+    def _on_remove(self, event=None) -> None:
+        selected = self.groups.selection
+        if selected:
+            self.groups.value = self.groups.value.drop(index=selected).reset_index(drop=True)
+            self.groups.selection = []
+
+    # -- config ---------------------------------------------------------- #
+    def option_widgets(self):
+        return [self.mode, self.round_key, self.known_key.row(), self.key_guesses]
+
+    def memory_widgets(self):
+        return [self.groups, self.mode, self.key_guesses, self.known_key.text]
+
+    def memory_advice(self) -> str:
+        return (
+            "Select a narrower sample range on the traces above, put fewer key bytes "
+            "in each block, or test fewer key guesses."
+        )
+
+    def build_config(self, **common) -> ChosenConfig:
+        mode = CHOSEN_MODES[self.mode.value]
+        return ChosenConfig(
+            **common,
+            mode=self.mode.value,
+            groups=self.table_groups(),
+            round_key=(self.round_key.value.strip() or None) if mode.needs_round_key else None,
+            known_key=self.known_key.value,
+            key_guesses=self.key_guesses.value.strip() or "all",
+        )
+
+    def config_from_widgets(self) -> ChosenConfig:
+        config = super().config_from_widgets()
+        config.check_groups_fit(self.state.trace_count)
+        return config
+
+    def apply_config(self, config: ChosenConfig) -> None:
+        self.mode.value = config.mode
+        self.round_key.value = config.round_key or ""
+        self.known_key.value = config.known_key
+        self.key_guesses.value = config.key_guesses
+        if config.groups:
+            self._set_groups(list(config.groups))
+            self._groups_auto = False
+            self.groups_note.object = "Groups loaded from the config."
+        else:
+            self.detect(force=True)
+
+    def run_analysis(self, config, on_progress) -> ChosenReport:
+        return run_chosen(config, on_progress=on_progress)
+
+    def show_report(self, report: ChosenReport) -> None:
+        expected = report.expected_key
+        extra = ""
+        if expected is not None:
+            extra = f"Expected {report.config.mode_info.recovers}: `{expected.hex(' ').upper()}`"
+        self.results[:] = self.view.show(report, extra_summary=extra)
+
+    def extra_sections(self) -> list:
+        groups_editor = pn.Column(
+            pn.pane.Markdown("**Trace blocks** (key bytes attacked with each block)", margin=(5, 10, 0, 10)),
+            pn.Row(
+                self.groups,
+                pn.Column(self.detect_button, self.add_button, self.remove_button),
+            ),
+            self.groups_note,
+        )
+        return [self.mode_note, groups_editor]
+
+
+# ---------------------------------------------------------------------- #
+# The app
+# ---------------------------------------------------------------------- #
+class ScapyterApp(pn.viewable.Viewer):
+    def __init__(self, file_path: str | None = None, **params):
+        super().__init__(**params)
+        self.state = ProjectState()
+        self.project = ProjectPanel(self.state)
+        self.viewer = TraceViewer(self.state)
+        self.tvla = TvlaTab(self.state)
+        self.cpa = CpaTab(self.state)
+        self.chosen = ChosenTab(self.state)
+        if file_path:
+            self.project.load(str(file_path))
+
+    def __panel__(self):
+        return pn.Column(
+            pn.pane.Markdown("## scapyter"),
+            self.project,
+            pn.Tabs(
+                ("Traces", self.viewer),
+                ("TVLA", self.tvla),
+                ("CPA", self.cpa),
+                ("Chosen input", self.chosen),
+                dynamic=False,
+                sizing_mode="stretch_width",
+            ),
+            sizing_mode="stretch_width",
+        )
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="scapyter side-channel analysis GUI")
+    parser.add_argument("file", nargs="?", help="trace file (.h5) to open")
+    parser.add_argument("--port", type=int, default=5006)
+    parser.add_argument("--no-browser", action="store_true", help="don't open a browser tab")
+    args = parser.parse_args(argv)
+
+    pn.extension("tabulator", sizing_mode="stretch_width")
+    pn.serve(
+        lambda: ScapyterApp(args.file).__panel__(),
+        port=args.port,
+        show=not args.no_browser,
+        title="scapyter",
+    )
+
+
+if __name__ == "__main__":
+    main()

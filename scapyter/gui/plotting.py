@@ -1,0 +1,551 @@
+"""Bokeh figures for the GUI.
+
+Traces can have hundreds of thousands of samples, too many to send to the
+browser for every line. ``ZoomableLines`` keeps the full-resolution data in
+Python and sends a min/max envelope of the visible window, recomputing it
+whenever the user zooms or pans (when served by Panel/Bokeh server). Once the
+visible window is small enough, the raw samples are shown.
+"""
+
+from collections.abc import Sequence
+
+import numpy as np
+from bokeh.events import RangesUpdate, SelectionGeometry
+from bokeh.models import (
+    BasicTickFormatter,
+    BoxAnnotation,
+    BoxSelectTool,
+    ColumnDataSource,
+    HoverTool,
+    Range1d,
+    Span,
+)
+from bokeh.palettes import Category10_10
+from bokeh.plotting import figure
+
+DEFAULT_MAX_POINTS = 2000
+MIN_VISIBLE_SAMPLES = 20  # zoom limit: never narrower than this many samples
+TOOLS = "xpan,xwheel_zoom,box_zoom,wheel_zoom,pan,reset,save"
+
+
+# ---------------------------------------------------------------------- #
+# Envelopes (min/max decimation) with bounded memory
+# ---------------------------------------------------------------------- #
+CHUNK_SAMPLES = 1 << 20  # samples per line processed at once
+
+
+def envelope(
+    read,
+    n_lines: int,
+    start: int,
+    end: int,
+    max_points: int = DEFAULT_MAX_POINTS,
+    chunk_samples: int = CHUNK_SAMPLES,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Min/max envelope of samples [start, end) with at most ``max_points``
+    per line.
+
+    ``read(a, b)`` returns the (n_lines, b - a) block of samples a..b. It is
+    called on chunks of about ``chunk_samples`` samples, so memory stays
+    bounded however long the lines are. Returns (x, y): x are sample
+    positions in the same coordinates as start/end, y has shape
+    (n_lines, len(x)). Each bucket contributes its min and max, so narrow
+    peaks stay visible when zoomed out.
+    """
+    count = end - start
+    if count <= 0:
+        return np.empty(0), np.empty((n_lines, 0))
+    if count <= max_points:
+        return np.arange(start, end), np.asarray(read(start, end))
+
+    bucket_size = int(np.ceil(count / max(1, max_points // 2)))
+    buckets = int(np.ceil(count / bucket_size))
+    per_chunk = max(1, chunk_samples // bucket_size)
+
+    y = None
+    for b0 in range(0, buckets, per_chunk):
+        b1 = min(buckets, b0 + per_chunk)
+        s0 = start + b0 * bucket_size
+        s1 = min(end, start + b1 * bucket_size)
+        block = np.asarray(read(s0, s1))
+        if y is None:
+            y = np.empty((n_lines, buckets * 2), dtype=block.dtype)
+        full = (s1 - s0) // bucket_size
+        if full:
+            blocks = block[:, : full * bucket_size].reshape(n_lines, full, bucket_size)
+            y[:, 2 * b0 : 2 * (b0 + full) : 2] = blocks.min(axis=2)
+            y[:, 2 * b0 + 1 : 2 * (b0 + full) : 2] = blocks.max(axis=2)
+        if b0 + full < b1:  # last, partial bucket
+            tail = block[:, full * bucket_size :]
+            y[:, 2 * (b0 + full)] = tail.min(axis=1)
+            y[:, 2 * (b0 + full) + 1] = tail.max(axis=1)
+
+    bucket_starts = start + np.arange(buckets) * bucket_size
+    x = np.empty(buckets * 2, dtype=np.float64)
+    x[0::2] = bucket_starts
+    x[1::2] = np.minimum(bucket_starts + bucket_size / 2, end - 1)
+    return x, y
+
+
+def minmax_decimate(
+    ys: np.ndarray,
+    start: int,
+    end: int,
+    max_points: int = DEFAULT_MAX_POINTS,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Envelope of the in-memory array ``ys[:, start:end]`` (x relative to column 0)."""
+    ys = np.atleast_2d(ys)
+    start = max(0, int(start))
+    end = min(ys.shape[1], int(end))
+    return envelope(lambda a, b: ys[:, a:b], ys.shape[0], start, end, max_points)
+
+
+class ArraySource:
+    """Lines held in memory, positioned at sample ``x0``."""
+
+    def __init__(self, ys: np.ndarray, x0: int = 0):
+        self.ys = np.atleast_2d(ys)
+        self.x_start = int(x0)
+        self.x_end = self.x_start + self.ys.shape[1]
+
+    @property
+    def n_lines(self) -> int:
+        return self.ys.shape[0]
+
+    def window(self, start: int, end: int, max_points: int) -> tuple[np.ndarray, np.ndarray]:
+        x, y = minmax_decimate(self.ys, start - self.x_start, end - self.x_start, max_points)
+        return x + self.x_start, y
+
+
+def stack_offsets(traces: np.ndarray, spacing: float = 1.2) -> np.ndarray:
+    """Vertical offsets that stack traces without overlapping.
+
+    Uses the median peak-to-peak amplitude so one outlier trace does not
+    squash the rest. Trace 0 ends up at the top. An envelope of the traces
+    works as well as the traces themselves (it keeps the extremes).
+    """
+    traces = np.atleast_2d(traces)
+    ptp = np.ptp(traces, axis=1)
+    step = float(np.median(ptp)) * spacing
+    if not np.isfinite(step) or step == 0:
+        step = 1.0
+    return -np.arange(len(traces)) * step
+
+
+def _padded_range(values: np.ndarray, fraction: float = 0.05) -> tuple[float, float]:
+    lo, hi = float(np.nanmin(values)), float(np.nanmax(values))
+    if lo == hi:
+        lo, hi = lo - 1, hi + 1
+    pad = (hi - lo) * fraction
+    return lo - pad, hi + pad
+
+
+# ---------------------------------------------------------------------- #
+# Zoom-aware multi-line renderer
+# ---------------------------------------------------------------------- #
+class ZoomableLines:
+    """Draws many lines on a figure, re-decimating on zoom/pan.
+
+    ``data`` is an array of lines (with ``x0`` its first sample) or any
+    source with ``n_lines``, ``x_start``, ``x_end`` and
+    ``window(start, end, max_points) -> (x, y)``, e.g. a file-backed source
+    for records too long to hold in memory. ``transform(y)`` adjusts each
+    window before drawing (used to stack traces).
+    """
+
+    def __init__(
+        self,
+        fig,
+        data,
+        x0: int = 0,
+        *,
+        colors: Sequence[str] | str = "#1f77b4",
+        alphas: Sequence[float] | float = 1.0,
+        widths: Sequence[float] | float = 1.0,
+        labels: Sequence[str] | None = None,
+        max_points: int = DEFAULT_MAX_POINTS,
+        transform=None,
+    ):
+        self.data = data if hasattr(data, "window") else ArraySource(data, x0)
+        self.max_points = max_points
+        self.transform = transform
+        n = self.data.n_lines
+
+        def per_line(value):
+            if isinstance(value, (str, int, float)):
+                return [value] * n
+            if len(value) != n:
+                raise ValueError(f"expected {n} values, got {len(value)}")
+            return list(value)
+
+        self._style = {
+            "color": per_line(colors),
+            "alpha": per_line(alphas),
+            "width": per_line(widths),
+            "label": per_line(labels) if labels is not None else [str(i) for i in range(n)],
+        }
+        self.source = ColumnDataSource(self._window_data(self.data.x_start, self.data.x_end))
+        self.renderer = fig.multi_line(
+            "xs",
+            "ys",
+            source=self.source,
+            line_color="color",
+            line_alpha="alpha",
+            line_width="width",
+        )
+        # One event per zoom/pan/reset (not one per range end), so a
+        # file-backed source reads the file once per interaction.
+        fig.on_event(RangesUpdate, lambda event: self.refresh(event.x0, event.x1))
+
+    def _window_data(self, x_start: float, x_end: float) -> dict:
+        start = max(self.data.x_start, int(np.floor(x_start)))
+        end = min(self.data.x_end, int(np.ceil(x_end)) + 1)
+        x, y = self.data.window(start, end, self.max_points)
+        if self.transform is not None:
+            y = self.transform(y)
+        return {"xs": [x] * len(y), "ys": list(y), **self._style}
+
+    def refresh(self, x_start: float | None, x_end: float | None) -> None:
+        """Show the window [x_start, x_end) given in absolute sample numbers."""
+        if x_start is None or x_end is None:
+            return
+        self.source.data = self._window_data(x_start, x_end)
+
+    @property
+    def point_count(self) -> int:
+        return sum(len(v) for v in self.source.data["xs"])
+
+
+def _base_figure(title: str, x0: int, x1: int, y_range, y_label: str, height: int):
+    fig = figure(
+        title=title,
+        height=height,
+        sizing_mode="stretch_width",
+        tools=TOOLS,
+        active_scroll="xwheel_zoom",
+        active_drag="box_zoom",
+        x_range=Range1d(
+            x0, x1, bounds=(x0, x1), min_interval=min(MIN_VISIBLE_SAMPLES, max(x1 - x0, 1))
+        ),
+        y_range=Range1d(*y_range),
+        x_axis_label="Sample",
+        y_axis_label=y_label,
+        output_backend="webgl",
+    )
+    fig.toolbar.logo = None
+    # sample numbers as plain integers (25,000,000 rather than 2.5e+7)
+    fig.xaxis.formatter = BasicTickFormatter(use_scientific=False)
+    return fig
+
+
+# ---------------------------------------------------------------------- #
+# Figures
+# ---------------------------------------------------------------------- #
+def trace_figure(
+    traces,
+    trace_indices: Sequence[int],
+    sample_start: int = 0,
+    *,
+    mode: str = "overlay",
+    show_mean: bool = False,
+    y_label: str = "Amplitude",
+    height: int = 500,
+):
+    """Overlay or stack traces to inspect noise and misalignment.
+
+    ``traces`` is an array (n_traces, samples) starting at ``sample_start``,
+    or a source (see ZoomableLines) whose lines are the traces, plus a mean
+    line last when ``source.has_mean`` is true (file sources compute it
+    while reading).
+
+    mode="overlay": all traces on one axis (misalignment shows as smearing).
+    mode="stacked": each trace on its own baseline, trace 0 at the top, so
+    shifts between neighbouring traces are easy to follow.
+    """
+    if mode not in ("overlay", "stacked"):
+        raise ValueError("mode must be 'overlay' or 'stacked'")
+
+    if hasattr(traces, "window"):
+        source = traces
+        has_mean = getattr(source, "has_mean", False)
+    else:
+        array = np.atleast_2d(np.asarray(traces))
+        has_mean = show_mean and mode == "overlay"
+        if has_mean:
+            array = np.vstack([array, array.mean(axis=0, dtype=np.float64).astype(array.dtype)])
+        source = ArraySource(array, sample_start)
+    n_traces = source.n_lines - (1 if has_mean else 0)
+
+    # Overview of the whole record: y range, stacking offsets and baselines
+    _, overview = source.window(source.x_start, source.x_end, DEFAULT_MAX_POINTS)
+    overview = np.asarray(overview, dtype=np.float64)
+
+    labels = [f"trace {i}" for i in trace_indices][:n_traces]
+    colors = [Category10_10[i % 10] for i in range(n_traces)]
+    transform = None
+    if mode == "stacked":
+        trace_view = overview[:n_traces]
+        offsets = stack_offsets(trace_view)
+        shift = offsets - np.median(trace_view, axis=1)
+
+        def transform(y, shift=shift):
+            return np.asarray(y[: len(shift)], dtype=np.float64) + shift[:, None]
+
+        y_range = _padded_range(trace_view + shift[:, None])
+        alphas, widths = 1.0, 1.0
+        line_colors, line_labels = colors, labels
+    else:
+        y_range = _padded_range(overview)
+        alphas = [0.6] * n_traces
+        widths = [1.0] * n_traces
+        line_colors, line_labels = colors, labels
+        if has_mean:
+            line_colors = colors + ["black"]
+            line_labels = labels + ["mean"]
+            alphas = alphas + [1.0]
+            widths = widths + [2.0]
+
+    if mode == "stacked" and has_mean:
+        # the mean line is not drawn when stacked; hide it from the renderer
+        source = _FirstLines(source, n_traces)
+
+    title = f"{n_traces} traces ({mode})"
+    fig = _base_figure(title, source.x_start, source.x_end, y_range, y_label, height)
+
+    lines = ZoomableLines(
+        fig,
+        source,
+        colors=line_colors,
+        alphas=alphas,
+        widths=widths,
+        labels=line_labels,
+        transform=transform,
+    )
+    fig.add_tools(
+        HoverTool(
+            renderers=[lines.renderer],
+            tooltips=[("", "@label"), ("sample", "$x{0}")],
+            line_policy="nearest",
+        )
+    )
+
+    if mode == "stacked":
+        fig.yaxis.ticker = sorted(offsets.tolist())
+        fig.yaxis.major_label_overrides = {
+            float(o): str(i) for o, i in zip(offsets, trace_indices)
+        }
+        fig.yaxis.axis_label = "Trace"
+
+    return fig, lines
+
+
+class _FirstLines:
+    """View of the first ``n`` lines of a source."""
+
+    def __init__(self, source, n: int):
+        self._source, self.n_lines = source, n
+        self.x_start, self.x_end = source.x_start, source.x_end
+
+    def window(self, start, end, max_points):
+        x, y = self._source.window(start, end, max_points)
+        return x, y[: self.n_lines]
+
+
+def tvla_figure(t_scores: np.ndarray, sample_start: int, threshold: float, height: int = 400):
+    t_scores = np.asarray(t_scores, dtype=np.float64)
+    lo, hi = _padded_range(np.concatenate([t_scores, [threshold, -threshold]]))
+    fig = _base_figure(
+        "Welch's t-test (fixed vs random)",
+        sample_start,
+        sample_start + len(t_scores),
+        (lo, hi),
+        "t-score",
+        height,
+    )
+    lines = ZoomableLines(fig, t_scores, sample_start, colors="#1f77b4", labels=["t"])
+    for level in (threshold, -threshold):
+        fig.add_layout(
+            Span(location=level, dimension="width", line_color="red", line_dash="dashed")
+        )
+    fig.add_layout(Span(location=0, dimension="width", line_color="black", line_alpha=0.3))
+    return fig, lines
+
+
+def correlation_figure(
+    corr_matrix: np.ndarray,
+    key_candidates: Sequence[int],
+    sample_start: int,
+    *,
+    best_key: int,
+    known_key: int | None = None,
+    height: int = 400,
+):
+    """Correlation vs sample for every key guess, best/known guesses on top."""
+    candidates = list(key_candidates)
+    highlighted = [best_key] + (
+        [known_key] if known_key is not None and known_key != best_key else []
+    )
+    order = [i for i, k in enumerate(candidates) if k not in highlighted]
+    order += [candidates.index(k) for k in reversed(highlighted) if k in candidates]
+
+    def style(k):
+        if k == best_key:
+            return "#d62728", 1.0, 1.5
+        if k == known_key:
+            return "#2ca02c", 1.0, 1.5
+        return "#999999", 0.25, 0.5
+
+    styles = [style(candidates[i]) for i in order]
+    ys = np.asarray(corr_matrix, dtype=np.float64)[order]
+
+    fig = _base_figure(
+        "Correlation vs sample",
+        sample_start,
+        sample_start + ys.shape[1],
+        _padded_range(ys),
+        "Correlation",
+        height,
+    )
+    lines = ZoomableLines(
+        fig,
+        ys,
+        sample_start,
+        colors=[s[0] for s in styles],
+        alphas=[s[1] for s in styles],
+        widths=[s[2] for s in styles],
+        labels=[f"key 0x{candidates[i]:02X}" for i in order],
+        max_points=1000,
+    )
+    fig.add_tools(
+        HoverTool(renderers=[lines.renderer], tooltips=[("", "@label")], line_policy="nearest")
+    )
+    return fig, lines
+
+
+def peak_correlation_figure(
+    peaks: np.ndarray,
+    key_candidates: Sequence[int],
+    *,
+    best_key: int,
+    known_key: int | None = None,
+    height: int = 300,
+):
+    """Peak |correlation| for each key guess."""
+    candidates = list(key_candidates)
+    colors = [
+        "#d62728" if k == best_key else "#2ca02c" if k == known_key else "#7f7f7f"
+        for k in candidates
+    ]
+    source = ColumnDataSource(
+        {
+            "key": candidates,
+            "peak": np.asarray(peaks, dtype=np.float64),
+            "color": colors,
+            "hex": [f"0x{k:02X}" for k in candidates],
+        }
+    )
+    fig = figure(
+        title="Peak |correlation| per key guess",
+        height=height,
+        sizing_mode="stretch_width",
+        tools="xpan,xwheel_zoom,box_zoom,reset,save",
+        active_scroll="xwheel_zoom",
+        x_axis_label="Key guess",
+        y_axis_label="max |correlation|",
+    )
+    fig.toolbar.logo = None
+    fig.vbar(x="key", top="peak", width=0.8, color="color", source=source)
+    fig.add_tools(HoverTool(tooltips=[("key", "@hex"), ("peak", "@peak{0.0000}")]))
+    return fig
+
+
+# ---------------------------------------------------------------------- #
+# Mouse selection of a sample range
+# ---------------------------------------------------------------------- #
+class RangeSelector:
+    """Lets the user pick a sample range on a trace figure with the mouse.
+
+    * Drag on the plot (the "Select sample range" tool) to draw a new range.
+    * Drag the edges of the shaded band to resize it.
+
+    ``on_change(start, end)`` callbacks receive integer sample numbers,
+    clamped to the figure's sample bounds, with ``end`` exclusive. ``set``
+    moves the band from Python without notifying callbacks.
+    """
+
+    def __init__(self, fig, renderer, start: int, end: int, color: str = "#ff7f0e"):
+        bounds = fig.x_range.bounds or (fig.x_range.start, fig.x_range.end)
+        self.lower, self.upper = int(bounds[0]), int(bounds[1])
+        self._callbacks = []
+        self._quiet = False
+
+        self.band = BoxAnnotation(
+            left=start,
+            right=end,
+            fill_color=color,
+            fill_alpha=0.15,
+            line_color=color,
+            line_alpha=0.8,
+            line_width=2,
+            editable=True,
+            # Edges only: a movable body would swallow drags meant to draw a
+            # new range (the band starts out covering the whole trace).
+            movable="none",
+            resizable="x",
+        )
+        fig.add_layout(self.band)
+
+        self.tool = BoxSelectTool(
+            dimensions="width",
+            renderers=[renderer],
+            description="Select sample range",
+            persistent=False,
+        )
+        fig.add_tools(self.tool)
+        fig.toolbar.active_drag = self.tool
+
+        # The selection itself is not used; keep lines from dimming
+        renderer.nonselection_glyph = renderer.glyph
+        renderer.selection_glyph = renderer.glyph
+        self._source = renderer.data_source
+
+        fig.on_event(SelectionGeometry, self._on_geometry)
+        self.band.on_change("left", self._on_band)
+        self.band.on_change("right", self._on_band)
+
+    @property
+    def value(self) -> tuple[int, int]:
+        return self._clamp(self.band.left, self.band.right)
+
+    def on_change(self, callback) -> None:
+        self._callbacks.append(callback)
+
+    def set(self, start: int, end: int) -> None:
+        self._quiet = True
+        try:
+            self.band.left, self.band.right = self._clamp(start, end)
+        finally:
+            self._quiet = False
+
+    def _clamp(self, start, end) -> tuple[int, int]:
+        start, end = sorted((float(start), float(end)))
+        start = min(max(int(round(start)), self.lower), self.upper - 1)
+        end = min(max(int(round(end)), start + 1), self.upper)
+        return start, end
+
+    def _notify(self, start, end) -> None:
+        start, end = self._clamp(start, end)
+        for callback in self._callbacks:
+            callback(start, end)
+
+    def _on_geometry(self, event) -> None:
+        geometry = event.geometry or {}
+        if geometry.get("type") != "rect" or not event.final:
+            return
+        self._source.selected.indices = []
+        self.set(geometry["x0"], geometry["x1"])
+        self._notify(geometry["x0"], geometry["x1"])
+
+    def _on_band(self, attr, old, new) -> None:
+        if not self._quiet and self.band.left is not None and self.band.right is not None:
+            self._notify(self.band.left, self.band.right)

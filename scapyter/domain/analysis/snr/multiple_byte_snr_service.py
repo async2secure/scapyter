@@ -1,8 +1,8 @@
 import numpy as np
-from tqdm import tqdm
 
 from scapyter.domain.analysis.snr.snr import ProgressiveSnr
 from scapyter.domain.targets.targets import Target
+from scapyter.domain.progress import ProgressCallback, track
 from scapyter.domain.progress_range.progress_range import get_progress_batch
 from scapyter.domain.repository.project_file_reader import ProjectFileReader
 from scapyter.domain.value_object import RangeParameters, DataSource
@@ -26,7 +26,11 @@ class MultiByteSnrService:
 
         self._snrs = {byte: ProgressiveSnr() for byte in self._byte_locations}
 
-    def run(self, batch_size: int = 50):
+    def run(
+        self,
+        batch_size: int = 50,
+        on_progress: ProgressCallback | None = None,
+    ):
 
         trace_range = self._range_parameters.trace_range
 
@@ -38,7 +42,7 @@ class MultiByteSnrService:
 
         sample_range = self._range_parameters.sample_range
 
-        for batch_range in tqdm(batch_range_list, desc="SNR"):
+        for batch_range in track(batch_range_list, desc="SNR", on_progress=on_progress):
 
             # Read ONCE
             batch = self._project_file_reader.get_batch(

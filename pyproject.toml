@@ -29,12 +29,21 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
+gui = [
+    "panel>=1.10,<2",
+    "nbformat>=5",
+]
 dev = [
     "jupyter",
     "black",
     "pytest",
     "scipy",
+    "panel>=1.10,<2",
+    "nbformat>=5",
 ]
+
+[project.scripts]
+scapyter-gui = "scapyter.gui.app:main"
 
 [tool.setuptools.packages.find]
 include = ["scapyter*"]

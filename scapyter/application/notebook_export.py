@@ -1,0 +1,368 @@
+"""Turn an analysis config into a Jupyter notebook of plain scapyter code.
+
+This is the bridge from the GUI's basic mode to advanced mode: the exported
+notebook performs exactly the same steps as ``analysis_runner`` but with the
+services written out, so users can modify any part of it.
+
+Cells that only plot are tagged ``plot`` so tests can execute the rest.
+"""
+
+import nbformat
+from nbformat.v4 import new_code_cell, new_markdown_cell, new_notebook
+
+from scapyter.application.config import AnalysisConfig, ChosenConfig, CpaConfig, TvlaConfig
+from scapyter.application.key_guesses import KeyGuessSpec, describe
+from scapyter.domain.value_object import Range
+
+PLOT_TAG = "plot"
+
+
+def _range_expr(value: Range | None, count_expr: str) -> str:
+    if value is None:
+        return f"Range(0, {count_expr})"
+    return f"Range({value.start}, {value.end})"
+
+
+def _setup_cell(config: AnalysisConfig, imports: list[str]) -> str:
+    return "\n".join(
+        [
+            *imports,
+            "from scapyter.domain.value_object import Range, RangeParameters",
+            "from scapyter.infrastructure.h5.readers.h5_project_file_reader import H5ProjectFileReader",
+            "",
+            f"reader = H5ProjectFileReader({config.file_path!r})",
+            'print(f"{reader.trace_count} traces x {reader.sample_count} samples, "',
+            '      f"metadata: {reader.metadata_names}")',
+            "",
+            "range_parameters = RangeParameters(",
+            f"    trace_range={_range_expr(config.trace_range, 'reader.trace_count')},",
+            f"    sample_range={_range_expr(config.sample_range, 'reader.sample_count')},",
+            ")",
+        ]
+    )
+
+
+def _key_guess_lines(config, byte_locations) -> list[str]:
+    """``key_guesses = {...}`` for a restricted guess set, or [] for all 256."""
+    if KeyGuessSpec.parse(config.key_guesses).kind == "all":
+        return []
+    lines = [f"# Key guesses: {config.key_guesses!r} ({describe(config.key_guesses)})", "key_guesses = {"]
+    for byte in byte_locations:
+        values = ", ".join(f"0x{v:02X}" for v in config.guesses_for(byte))
+        lines.append(f"    {byte}: [{values}],")
+    return lines + ["}", ""]
+
+
+def _config_markdown(title: str, config: AnalysisConfig) -> str:
+    return "\n".join(
+        [
+            f"# {title}",
+            "",
+            "Exported from the scapyter GUI. The configuration used:",
+            "",
+            "```json",
+            config.to_json(),
+            "```",
+        ]
+    )
+
+
+def _plot_cell(source: str):
+    return new_code_cell(source, metadata={"tags": [PLOT_TAG]})
+
+
+def tvla_notebook(config: TvlaConfig) -> nbformat.NotebookNode:
+    fixed_value = config.fixed_value_bytes
+    fixed_expr = (
+        "None  # detected automatically as the most common value"
+        if fixed_value is None
+        else f"np.frombuffer(bytes.fromhex({fixed_value.hex()!r}), dtype=np.uint8)"
+    )
+
+    cells = [
+        new_markdown_cell(_config_markdown("TVLA (fixed vs random)", config)),
+        new_code_cell(
+            _setup_cell(
+                config,
+                [
+                    "import numpy as np",
+                    "",
+                    "from scapyter.domain.analysis.tvla.service import TvlaService",
+                    "from scapyter.ui.tvla_plotter import TvlaPlotter",
+                ],
+            )
+        ),
+        new_code_cell(
+            "\n".join(
+                [
+                    "service = TvlaService(",
+                    "    project_file_reader=reader,",
+                    "    range_parameters=range_parameters,",
+                    f"    group_field={config.group_field!r},",
+                    f"    fixed_value={fixed_expr},",
+                    ")",
+                    f"result = service.calculate(batch_size={config.batch_size})",
+                ]
+            )
+        ),
+        new_code_cell(
+            "\n".join(
+                [
+                    f"threshold = {config.threshold!r}",
+                    "leaking_samples = np.flatnonzero(np.abs(result.t_scores) > threshold) + result.sample_start",
+                    "",
+                    'print(f"max |t| = {np.abs(result.t_scores).max():.2f}")',
+                    'print(f"{len(leaking_samples)} samples exceed |t| > {threshold}")',
+                    "if len(leaking_samples):",
+                    '    print(f"first leaking sample: {leaking_samples[0]}")',
+                ]
+            )
+        ),
+        _plot_cell(
+            "%matplotlib inline\nTvlaPlotter(threshold=threshold).plot(result)"
+        ),
+    ]
+    return new_notebook(cells=cells, metadata=_kernel_metadata())
+
+
+def cpa_notebook(config: CpaConfig) -> nbformat.NotebookNode:
+    known_key = config.known_key_bytes
+    known_key_expr = "None" if known_key is None else f"bytes.fromhex({known_key.hex()!r})"
+    first_byte = config.byte_locations[0]
+
+    cells = [
+        new_markdown_cell(_config_markdown("Correlation power analysis", config)),
+        new_code_cell(
+            _setup_cell(
+                config,
+                [
+                    "from scapyter.application.analysis.correlation.multiple_correlation_service import MultiCorrelationService",
+                    "from scapyter.application.trace.trace_batch_service import TraceBatchService",
+                    "from scapyter.domain.analysis.correlation.cpa import CpaCorrelation",
+                    "from scapyter.domain.analysis.correlation.key_ranking import best_guess, key_rank, ranked_candidates",
+                    "from scapyter.domain.analysis.correlation.value_objects.correlation_functions import CorrelationFunction",
+                    f"from scapyter.domain.leakage_functions.leakage_functions import {config.leakage_function}",
+                    "from scapyter.domain.leakage_model.leakage_model import LeakageModel",
+                    f"from scapyter.domain.targets.targets import {config.target}",
+                    "from scapyter.domain.value_object import DataSource, KeyByteGuesses",
+                    "from scapyter.ui.correlation_plotter import CorrelationPlotter",
+                ],
+            )
+        ),
+        new_code_cell(
+            "\n".join(
+                [
+                    f"byte_locations = {list(config.byte_locations)!r}",
+                    "",
+                    *_key_guess_lines(config, config.byte_locations),
+                    "correlation_functions = [",
+                    "    CorrelationFunction(",
+                    "        correlation=CpaCorrelation(),",
+                    "        leakage_model=LeakageModel(",
+                    f"            target={config.target}(),",
+                    f"            leakage_function={config.leakage_function}(),",
+                    "            byte_location=byte_location,",
+                    "            key_byte_guesses=" + (
+                        "KeyByteGuesses.from_full256_range(),"
+                        if KeyGuessSpec.parse(config.key_guesses).kind == "all"
+                        else "KeyByteGuesses(key_guesses[byte_location]),"
+                    ),
+                    "        ),",
+                    "    )",
+                    "    for byte_location in byte_locations",
+                    "]",
+                    "",
+                    "service = MultiCorrelationService(",
+                    "    trace_batch_service=TraceBatchService(range_parameters, reader),",
+                    f"    data_source=DataSource({config.data_source!r}),",
+                    ")",
+                    f"results = service.run(correlation_functions, batch_size={config.batch_size})",
+                ]
+            )
+        ),
+        new_code_cell(
+            "\n".join(
+                [
+                    f"known_key = {known_key_expr}",
+                    "",
+                    "for result in results:",
+                    "    top = ranked_candidates(result)[:3]",
+                    '    line = f"byte {result.byte_index:2d}: " + "  ".join(f"{k:02X} ({c:.3f})" for k, c in top)',
+                    "    if known_key is not None:",
+                    '        line += f"   correct key rank: {key_rank(result, known_key[result.byte_index])}"',
+                    "    print(line)",
+                    "",
+                    'print("recovered:", " ".join(f"{best_guess(r):02X}" for r in results))',
+                ]
+            )
+        ),
+        _plot_cell(
+            "\n".join(
+                [
+                    "%matplotlib inline",
+                    "plotter = CorrelationPlotter(results)",
+                    f"byte_index = {first_byte}",
+                    "known = None if known_key is None else known_key[byte_index]",
+                    "plotter.plot_correlation_vs_samples(byte_index, known_key=known)",
+                    "plotter.plot_correlation_vs_keys(byte_index, known_key=known)",
+                ]
+            )
+        ),
+    ]
+    return new_notebook(cells=cells, metadata=_kernel_metadata())
+
+
+# mode name -> (target class, keyword for the round key or None)
+_CHOSEN_TARGETS = {
+    "chosen_plaintext": ("ChosenPlaintextRegisterDeltaByte", None),
+    "chosen_ciphertext": ("ChosenCiphertextDeltaByte", None),
+    "chosen_plaintext_round2": ("Round2RegisterDeltaByte", "round_key_0"),
+    "chosen_ciphertext_round13": ("Round13RegisterDeltaByte", "round_key_14"),
+}
+
+
+def chosen_notebook(config: ChosenConfig) -> nbformat.NotebookNode:
+    mode = config.mode_info
+    target_class, round_key_kwarg = _CHOSEN_TARGETS[config.mode]
+    round_key = config.round_key_bytes
+    expected = config.expected_key
+
+    if round_key_kwarg is None:
+        factory_lines = [f"target_factory = {target_class}"]
+    else:
+        factory_lines = [
+            f"round_key = np.frombuffer(bytes.fromhex({round_key.hex()!r}), dtype=np.uint8)  # {mode.round_key_name}",
+            f"target_factory = lambda output_byte: {target_class}(output_byte, {round_key_kwarg}=round_key)",
+        ]
+
+    if config.groups:
+        group_lines = ["groups = ["]
+        for group in config.groups:
+            group_lines += [
+                "    AttackGroup(",
+                f"        byte_locations={list(group.byte_locations)!r},",
+                "        range_parameters=RangeParameters(",
+                f"            trace_range=Range({group.trace_range.start}, {group.trace_range.end}),",
+                "            sample_range=range_parameters.sample_range,",
+                "        ),",
+                "    ),",
+            ]
+        group_lines.append("]")
+    else:
+        detect_key = "None" if round_key is None else "bytes(round_key)"
+        group_lines = [
+            "# Detect the trace block for each key byte automatically",
+            "detected = detect_chosen_groups(",
+            f"    reader, CHOSEN_MODES[{config.mode!r}], range_parameters.trace_range, {detect_key}",
+            ")",
+            "groups = [",
+            "    AttackGroup(",
+            "        byte_locations=list(g.byte_locations),",
+            "        range_parameters=RangeParameters(g.trace_range, range_parameters.sample_range),",
+            "    )",
+            "    for g in detected",
+            "]",
+        ]
+    group_lines.append(
+        'print("\\n".join(f"bytes {g.byte_locations}: traces {g.range_parameters.trace_range.as_tuple}" for g in groups))'
+    )
+
+    imports = [
+        "import numpy as np",
+        "",
+        "from scapyter.application.analysis.correlation.chosen_analysis.chosen_analysis_service import ChosenRegisterAttack",
+        "from scapyter.application.analysis.models.attack_group import AttackGroup",
+        "from scapyter.domain.analysis.correlation.key_ranking import best_guess, key_rank, ranked_candidates",
+        f"from scapyter.domain.targets.targets import {target_class}",
+        "from scapyter.domain.value_object import DataSource, KeyByteGuesses",
+        "from scapyter.ui.correlation_plotter import CorrelationPlotter",
+    ]
+    if not config.groups:
+        imports[2:2] = [
+            "from scapyter.application.analysis_runner import detect_chosen_groups",
+            "from scapyter.application.chosen_modes import CHOSEN_MODES",
+        ]
+
+    cells = [
+        new_markdown_cell(
+            _config_markdown(f"{mode.label}: recovers {mode.recovers}", config)
+        ),
+        new_code_cell(_setup_cell(config, imports)),
+        new_code_cell(
+            "\n".join(
+                factory_lines + [""] + _key_guess_lines(config, range(16)) + group_lines
+            )
+        ),
+        new_code_cell(
+            "\n".join(
+                [
+                    "attack = ChosenRegisterAttack(",
+                    "    project_file_reader=reader,",
+                    f"    data_source=DataSource({mode.data_source.value!r}),",
+                    "    target_factory=target_factory,",
+                    *(
+                        []
+                        if KeyGuessSpec.parse(config.key_guesses).kind == "all"
+                        else ["    key_guesses=lambda byte: KeyByteGuesses(key_guesses[byte]),"]
+                    ),
+                    ")",
+                    f"results = attack.attack_groups(groups, batch_size={config.batch_size})",
+                ]
+            )
+        ),
+        new_code_cell(
+            "\n".join(
+                [
+                    f"# {mode.recovers}" + ("" if expected is None else ", derived from the known master key"),
+                    f"expected_key = {'None' if expected is None else f'bytes.fromhex({expected.hex()!r})'}",
+                    "",
+                    "for result in sorted(results, key=lambda r: r.byte_index):",
+                    "    top = ranked_candidates(result)[:3]",
+                    '    line = f"byte {result.byte_index:2d}: " + "  ".join(f"{k:02X} ({c:.3f})" for k, c in top)',
+                    "    if expected_key is not None:",
+                    '        line += f"   correct key rank: {key_rank(result, expected_key[result.byte_index])}"',
+                    "    print(line)",
+                    "",
+                    'print("recovered:", " ".join(f"{best_guess(r):02X}" for r in sorted(results, key=lambda r: r.byte_index)))',
+                ]
+            )
+        ),
+        _plot_cell(
+            "\n".join(
+                [
+                    "%matplotlib inline",
+                    "plotter = CorrelationPlotter(results)",
+                    "byte_index = results[0].byte_index",
+                    "known = None if expected_key is None else expected_key[byte_index]",
+                    "plotter.plot_correlation_vs_samples(byte_index, known_key=known)",
+                    "plotter.plot_correlation_vs_keys(byte_index, known_key=known)",
+                ]
+            )
+        ),
+    ]
+    return new_notebook(cells=cells, metadata=_kernel_metadata())
+
+
+def config_to_notebook(config: AnalysisConfig) -> nbformat.NotebookNode:
+    if isinstance(config, TvlaConfig):
+        return tvla_notebook(config)
+    if isinstance(config, CpaConfig):
+        return cpa_notebook(config)
+    if isinstance(config, ChosenConfig):
+        return chosen_notebook(config)
+    raise TypeError(f"No notebook export for {type(config).__name__}")
+
+
+def notebook_to_bytes(notebook: nbformat.NotebookNode) -> bytes:
+    return nbformat.writes(notebook).encode()
+
+
+def _kernel_metadata() -> dict:
+    return {
+        "kernelspec": {
+            "display_name": "Python 3",
+            "language": "python",
+            "name": "python3",
+        },
+        "language_info": {"name": "python"},
+    }

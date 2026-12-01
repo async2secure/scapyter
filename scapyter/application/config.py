@@ -1,0 +1,403 @@
+"""Serializable analysis configurations.
+
+A config captures everything needed to reproduce one analysis run. The GUI
+fills one in, ``scapyter.application.analysis_runner`` executes it, and the
+notebook exporter turns it into equivalent plain scapyter code.
+
+Configs round-trip through JSON::
+
+    config = CpaConfig(file_path="traces.h5", byte_locations=(0, 1))
+    config.save("cpa.json")
+    assert load_config("cpa.json") == config
+"""
+
+import json
+from dataclasses import asdict, dataclass, field, fields
+from pathlib import Path
+from typing import ClassVar
+
+from scapyter.domain.leakage_functions.leakage_functions import (
+    HammingWeight,
+    LeakageFunction,
+    Value,
+)
+from scapyter.domain.targets.targets import (
+    InverseShiftRowInvSboxOutput,
+    InvSboxOutput,
+    SboxInputOutputHammingDistance,
+    SboxOutput,
+    ShiftRowsInvSboxXor,
+    Target,
+)
+from scapyter.application.chosen_modes import CHOSEN_MODES, ChosenMode
+from scapyter.application.key_guesses import KeyGuessSpec
+from scapyter.domain.value_object import DataSource, KeyByteGuesses, Range, RangeParameters
+
+# Targets and leakage functions that need no constructor arguments, so they
+# can be chosen by name from a GUI or a JSON file.
+TARGETS: dict[str, type[Target]] = {
+    "SboxOutput": SboxOutput,
+    "InvSboxOutput": InvSboxOutput,
+    "InverseShiftRowInvSboxOutput": InverseShiftRowInvSboxOutput,
+    "ShiftRowsInvSboxXor": ShiftRowsInvSboxXor,
+    "SboxInputOutputHammingDistance": SboxInputOutputHammingDistance,
+}
+
+LEAKAGE_FUNCTIONS: dict[str, type[LeakageFunction]] = {
+    "HammingWeight": HammingWeight,
+    "Value": Value,
+}
+
+DATA_SOURCES = tuple(source.value for source in DataSource)
+
+
+def _range_to_json(value: Range | None) -> list[int] | None:
+    return None if value is None else [value.start, value.end]
+
+
+def _range_from_json(value) -> Range | None:
+    if value is None:
+        return None
+    if isinstance(value, Range):
+        return value
+    start, end = value
+    return Range(int(start), int(end))
+
+
+def _parse_hex(value: str, name: str) -> bytes:
+    cleaned = value.replace(" ", "").replace(":", "")
+    if cleaned.lower().startswith("0x"):
+        cleaned = cleaned[2:]
+    try:
+        return bytes.fromhex(cleaned)
+    except ValueError:
+        raise ValueError(f"{name} must be a hex string, got {value!r}") from None
+
+
+def _check_key_guesses(spec: str, known_key: str | None) -> None:
+    parsed = KeyGuessSpec.parse(spec)  # raises on bad syntax
+    if parsed.needs_known_key and known_key is None:
+        raise ValueError(f"key_guesses {spec!r} needs a known key")
+
+
+@dataclass(frozen=True)
+class AnalysisConfig:
+    """Fields shared by every analysis.
+
+    trace_range / sample_range of None mean "the whole file".
+    """
+
+    ANALYSIS: ClassVar[str] = ""
+
+    file_path: str
+    trace_range: Range | None = None
+    sample_range: Range | None = None
+    batch_size: int = 200
+
+    def __post_init__(self):
+        object.__setattr__(self, "file_path", str(self.file_path))
+        object.__setattr__(self, "trace_range", _range_from_json(self.trace_range))
+        object.__setattr__(self, "sample_range", _range_from_json(self.sample_range))
+
+        if self.batch_size <= 0:
+            raise ValueError("batch_size must be greater than 0")
+        for name in ("trace_range", "sample_range"):
+            value = getattr(self, name)
+            if value is not None and (value.start < 0 or not value.is_valid):
+                raise ValueError(f"{name} {value.as_tuple} is not a valid range")
+
+    def resolve_ranges(self, trace_count: int, sample_count: int) -> RangeParameters:
+        """Fill in the defaults for a file and check the ranges fit inside it."""
+        trace_range = self.trace_range or Range(0, trace_count)
+        sample_range = self.sample_range or Range(0, sample_count)
+
+        if trace_range.end > trace_count:
+            raise ValueError(
+                f"trace_range {trace_range.as_tuple} exceeds the file's "
+                f"{trace_count} traces"
+            )
+        if sample_range.end > sample_count:
+            raise ValueError(
+                f"sample_range {sample_range.as_tuple} exceeds the file's "
+                f"{sample_count} samples"
+            )
+        return RangeParameters(trace_range=trace_range, sample_range=sample_range)
+
+    # ------------------------------------------------------------------ #
+    # Serialization
+    # ------------------------------------------------------------------ #
+    def to_dict(self) -> dict:
+        data = asdict(self)
+        data["trace_range"] = _range_to_json(self.trace_range)
+        data["sample_range"] = _range_to_json(self.sample_range)
+        for key, value in data.items():
+            if isinstance(value, tuple):
+                data[key] = list(value)
+        return {"analysis": self.ANALYSIS, **data}
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "AnalysisConfig":
+        data = dict(data)
+        analysis = data.pop("analysis", cls.ANALYSIS)
+        if analysis != cls.ANALYSIS:
+            raise ValueError(
+                f"Config is for {analysis!r} analysis, not {cls.ANALYSIS!r}"
+            )
+        known = {f.name for f in fields(cls)}
+        unknown = sorted(set(data) - known)
+        if unknown:
+            raise ValueError(f"Unknown {cls.ANALYSIS} config fields: {unknown}")
+        return cls(**data)
+
+    def to_json(self) -> str:
+        return json.dumps(self.to_dict(), indent=2)
+
+    def save(self, path: str | Path) -> None:
+        Path(path).write_text(self.to_json() + "\n")
+
+
+@dataclass(frozen=True)
+class TvlaConfig(AnalysisConfig):
+    """Fixed-vs-random TVLA.
+
+    fixed_value: hex string of the fixed group's value in ``group_field``;
+    None detects it as the most common value.
+    """
+
+    ANALYSIS: ClassVar[str] = "tvla"
+
+    group_field: str = "plaintext"
+    fixed_value: str | None = None
+    threshold: float = 4.5
+
+    def __post_init__(self):
+        super().__post_init__()
+        if self.fixed_value is not None:
+            if self.fixed_value.strip() == "":
+                object.__setattr__(self, "fixed_value", None)
+            else:
+                self.fixed_value_bytes  # validate
+        if self.threshold <= 0:
+            raise ValueError("threshold must be greater than 0")
+
+    @property
+    def fixed_value_bytes(self) -> bytes | None:
+        if self.fixed_value is None:
+            return None
+        return _parse_hex(self.fixed_value, "fixed_value")
+
+
+@dataclass(frozen=True)
+class CpaConfig(AnalysisConfig):
+    """Correlation power analysis over one or more key bytes.
+
+    known_key: optional hex key (16 bytes) used to report the rank of the
+    correct key byte, and by key_guesses "known"/"known+N".
+    key_guesses: which key-byte values to test, see
+    ``scapyter.application.key_guesses`` ("all", "known", "known+20",
+    "0x00-0x0F, 0x2B").
+    """
+
+    ANALYSIS: ClassVar[str] = "cpa"
+
+    data_source: str = DataSource.PLAINTEXT.value
+    target: str = "SboxOutput"
+    leakage_function: str = "HammingWeight"
+    byte_locations: tuple[int, ...] = field(default_factory=lambda: tuple(range(16)))
+    known_key: str | None = None
+    key_guesses: str = "all"
+
+    def __post_init__(self):
+        super().__post_init__()
+        object.__setattr__(
+            self, "byte_locations", tuple(int(b) for b in self.byte_locations)
+        )
+
+        if self.data_source not in DATA_SOURCES:
+            raise ValueError(
+                f"data_source must be one of {DATA_SOURCES}, got {self.data_source!r}"
+            )
+        if self.target not in TARGETS:
+            raise ValueError(
+                f"target must be one of {sorted(TARGETS)}, got {self.target!r}"
+            )
+        if self.leakage_function not in LEAKAGE_FUNCTIONS:
+            raise ValueError(
+                f"leakage_function must be one of {sorted(LEAKAGE_FUNCTIONS)}, "
+                f"got {self.leakage_function!r}"
+            )
+        if not self.byte_locations:
+            raise ValueError("byte_locations must not be empty")
+        if len(set(self.byte_locations)) != len(self.byte_locations):
+            raise ValueError("byte_locations must not contain duplicates")
+        if any(not 0 <= b < 16 for b in self.byte_locations):
+            raise ValueError("byte_locations must be between 0 and 15")
+
+        if self.known_key is not None:
+            if self.known_key.strip() == "":
+                object.__setattr__(self, "known_key", None)
+            elif len(self.known_key_bytes) != 16:
+                raise ValueError("known_key must be 16 bytes (32 hex characters)")
+        _check_key_guesses(self.key_guesses, self.known_key)
+
+    @property
+    def known_key_bytes(self) -> bytes | None:
+        if self.known_key is None:
+            return None
+        return _parse_hex(self.known_key, "known_key")
+
+    def guesses_for(self, byte_location: int) -> KeyByteGuesses:
+        return KeyGuessSpec.parse(self.key_guesses).for_byte(byte_location, self.known_key_bytes)
+
+
+
+@dataclass(frozen=True)
+class ChosenGroup:
+    """Key bytes attacked together with one block of traces."""
+
+    byte_locations: tuple[int, ...]
+    trace_range: Range
+
+    def __post_init__(self):
+        object.__setattr__(
+            self, "byte_locations", tuple(int(b) for b in self.byte_locations)
+        )
+        object.__setattr__(self, "trace_range", _range_from_json(self.trace_range))
+        if not self.byte_locations:
+            raise ValueError("a group must attack at least one byte")
+        if any(not 0 <= b < 16 for b in self.byte_locations):
+            raise ValueError("group byte locations must be between 0 and 15")
+        if self.trace_range.start < 0 or not self.trace_range.is_valid:
+            raise ValueError(f"group trace range {self.trace_range.as_tuple} is not valid")
+
+    def to_dict(self) -> dict:
+        return {
+            "byte_locations": list(self.byte_locations),
+            "trace_range": _range_to_json(self.trace_range),
+        }
+
+    @classmethod
+    def coerce(cls, value) -> "ChosenGroup":
+        if isinstance(value, ChosenGroup):
+            return value
+        return cls(**value)
+
+
+@dataclass(frozen=True)
+class ChosenConfig(AnalysisConfig):
+    """Chosen-plaintext/ciphertext register attack (sum of 32 bit-CPAs).
+
+    groups: which key bytes to attack with which block of traces. Empty means
+        detect the blocks automatically within ``trace_range`` at run time.
+    round_key: hex key the mode's target needs (K0 or K14), if any.
+    known_key: optional hex *master* key, used to report ranks; the key the
+        mode actually recovers is derived from it (and used by key_guesses
+        "known"/"known+N").
+    key_guesses: which key-byte values to test (see CpaConfig).
+    """
+
+    ANALYSIS: ClassVar[str] = "chosen"
+
+    mode: str = "chosen_plaintext"
+    groups: tuple[ChosenGroup, ...] = ()
+    round_key: str | None = None
+    known_key: str | None = None
+    key_guesses: str = "all"
+
+    def __post_init__(self):
+        super().__post_init__()
+        if self.mode not in CHOSEN_MODES:
+            raise ValueError(
+                f"mode must be one of {sorted(CHOSEN_MODES)}, got {self.mode!r}"
+            )
+        object.__setattr__(
+            self, "groups", tuple(ChosenGroup.coerce(g) for g in self.groups)
+        )
+
+        attacked = [b for group in self.groups for b in group.byte_locations]
+        duplicates = sorted({b for b in attacked if attacked.count(b) > 1})
+        if duplicates:
+            raise ValueError(f"key bytes {duplicates} appear in more than one group")
+
+        for name in ("round_key", "known_key"):
+            value = getattr(self, name)
+            if value is not None and value.strip() == "":
+                object.__setattr__(self, name, None)
+
+        if self.mode_info.needs_round_key:
+            if self.round_key is None:
+                raise ValueError(
+                    f"{self.mode_info.label} needs round_key ({self.mode_info.round_key_name})"
+                )
+            if len(self.round_key_bytes) != 16:
+                raise ValueError("round_key must be 16 bytes (32 hex characters)")
+        elif self.round_key is not None:
+            raise ValueError(f"{self.mode_info.label} does not use a round_key")
+
+        if self.known_key is not None:
+            length = self.mode_info.master_key_length
+            if len(self.known_key_bytes) != length:
+                raise ValueError(
+                    f"known_key must be the {length}-byte master key "
+                    f"({2 * length} hex characters)"
+                )
+        _check_key_guesses(self.key_guesses, self.known_key)
+
+    @property
+    def mode_info(self) -> ChosenMode:
+        return CHOSEN_MODES[self.mode]
+
+    @property
+    def round_key_bytes(self) -> bytes | None:
+        return None if self.round_key is None else _parse_hex(self.round_key, "round_key")
+
+    @property
+    def known_key_bytes(self) -> bytes | None:
+        return None if self.known_key is None else _parse_hex(self.known_key, "known_key")
+
+    @property
+    def expected_key(self) -> bytes | None:
+        """The key this attack recovers, derived from known_key."""
+        key = self.known_key_bytes
+        return None if key is None else self.mode_info.expected_key(key)
+
+    def check_groups_fit(self, trace_count: int) -> None:
+        for group in self.groups:
+            if group.trace_range.end > trace_count:
+                raise ValueError(
+                    f"group {list(group.byte_locations)} trace range "
+                    f"{group.trace_range.as_tuple} exceeds the file's {trace_count} traces"
+                )
+
+    def guesses_for(self, byte_location: int) -> KeyByteGuesses:
+        return KeyGuessSpec.parse(self.key_guesses).for_byte(byte_location, self.expected_key)
+
+
+    def to_dict(self) -> dict:
+        data = super().to_dict()
+        data["groups"] = [group.to_dict() for group in self.groups]
+        return data
+
+
+CONFIG_TYPES: dict[str, type[AnalysisConfig]] = {
+    TvlaConfig.ANALYSIS: TvlaConfig,
+    CpaConfig.ANALYSIS: CpaConfig,
+    ChosenConfig.ANALYSIS: ChosenConfig,
+}
+
+
+def config_from_dict(data: dict) -> AnalysisConfig:
+    analysis = data.get("analysis")
+    if analysis not in CONFIG_TYPES:
+        raise ValueError(
+            f"Unknown analysis {analysis!r}; expected one of {sorted(CONFIG_TYPES)}"
+        )
+    return CONFIG_TYPES[analysis].from_dict(data)
+
+
+def config_from_json(text: str) -> AnalysisConfig:
+    return config_from_dict(json.loads(text))
+
+
+def load_config(path: str | Path) -> AnalysisConfig:
+    return config_from_json(Path(path).read_text())

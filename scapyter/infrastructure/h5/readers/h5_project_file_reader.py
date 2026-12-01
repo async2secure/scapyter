@@ -113,6 +113,11 @@ class H5ProjectFileReader(ProjectFileReader):
         return self._map[name][trace_range.start : trace_range.end]
 
     @property
+    def metadata_names(self) -> list[str]:
+        """Metadata fields available in get_batch, without reading any traces."""
+        return sorted(self._map)
+
+    @property
     def is_raw(self) -> bool:
         """True if the file stores integer ADC codes with a TraceScaling."""
         return self.scaling is not None

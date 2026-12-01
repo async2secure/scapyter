@@ -14,6 +14,26 @@ from scapyter.domain.targets.utils import (
 )
 
 
+class _KnownPartCache:
+    """Caches a key-independent transform of the last ``known_data`` seen.
+
+    LeakageModel calls ``calculate`` once per key guess with the same batch
+    array, so the transform only needs computing once per batch. The array is
+    held by reference, so an identity check cannot match a different array.
+    """
+
+    def __init__(self, transform):
+        self._transform = transform
+        self._input = None
+        self._output = None
+
+    def __call__(self, known_data: np.ndarray) -> np.ndarray:
+        if known_data is not self._input:
+            self._output = self._transform(known_data)
+            self._input = known_data
+        return self._output
+
+
 class Target(ABC):
 
     @abstractmethod
@@ -157,15 +177,17 @@ class Round2RegisterDeltaByte(Target):
             raise ValueError(f"output_byte must be 0..3, not {output_byte}")
         self.output_byte = output_byte
         self.round_key_0 = np.asarray(round_key_0, dtype=np.uint8)
+        # R1 without k1 depends only on the plaintext, not on the key guess
+        self._known_part = _KnownPartCache(
+            lambda data: mix_columns(shift_rows(SBOX[data ^ self.round_key_0]))
+        )
 
     def calculate(self, known_data, byte_location, key_guess, meta=None) -> np.ndarray:
         """byte_location is an R1 BYTE INDEX (0..15), i.e. the k1 byte being guessed -- NOT the
         plaintext byte that varies. Pick the trace block with plaintext_byte_for(byte_location),
         but still pass byte_location (the R1 index) here."""
 
-        known_part = mix_columns(
-            shift_rows(SBOX[known_data ^ self.round_key_0])
-        )  # R1 without k1
+        known_part = self._known_part(known_data)  # R1 without k1
         s = SBOX[known_part[:, byte_location] ^ np.uint8(key_guess)]
 
         row = byte_location % 4
@@ -187,6 +209,11 @@ class Round13RegisterDeltaByte(Target):
             raise ValueError(f"output_byte must be 0..3, not {output_byte}")
         self.output_byte = output_byte
         self.round_key_14 = np.asarray(round_key_14, dtype=np.uint8)
+        self._known_part = _KnownPartCache(
+            lambda data: inverse_mix_columns(
+                INV_SBOX[inverse_shift_rows(data ^ self.round_key_14)]
+            )
+        )
 
     @staticmethod
     def ciphertext_byte_for(byte_location: int) -> int:
@@ -195,9 +222,7 @@ class Round13RegisterDeltaByte(Target):
         return 4 * (byte_location // 4)
 
     def calculate(self, known_data, byte_location, key_guess, meta=None) -> np.ndarray:
-        known_part = inverse_mix_columns(
-            INV_SBOX[inverse_shift_rows(known_data ^ self.round_key_14)]
-        )
+        known_part = self._known_part(known_data)
         s = INV_SBOX[known_part[:, byte_location] ^ np.uint8(key_guess)]
 
         row = byte_location % 4

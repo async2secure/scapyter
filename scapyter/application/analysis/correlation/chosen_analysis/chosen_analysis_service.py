@@ -36,6 +36,7 @@ from scapyter.domain.analysis.correlation.value_objects.progressive_cpa_result i
 )
 from scapyter.domain.leakage_functions.leakage_functions import Monobit
 from scapyter.domain.leakage_model.leakage_model import LeakageModel
+from scapyter.domain.progress import ProgressCallback
 from scapyter.domain.progress_range.progress_range import get_progress_batch
 from scapyter.domain.repository.project_file_reader import ProjectFileReader
 from scapyter.domain.targets.targets import (
@@ -61,9 +62,12 @@ class ChosenRegisterAttack:
         project_file_reader: ProjectFileReader,
         data_source: DataSource,
         target_factory: Callable[[int], Target],
+        key_guesses: Callable[[int], KeyByteGuesses] | None = None,
     ):
         self._project_file_reader = project_file_reader
         self._data_source = data_source
+        # key_guesses(byte_location) -> KeyByteGuesses; default: all 256 values
+        self._key_guesses = key_guesses or (lambda _: KeyByteGuesses.from_full256_range())
         # target_factory(output_byte) -> Target, called once per output byte (0..3) inside
         # build_functions. For a target that needs extra fixed state (e.g.
         # Round2RegisterDeltaByte's round_key_0), bind it ahead of time:
@@ -97,6 +101,7 @@ class ChosenRegisterAttack:
 
     def build_functions(self, byte_location: int) -> list["CorrelationFunction"]:
         """32 CPAs: 4 output bytes of Delta' x 8 single bits."""
+        guesses = self._key_guesses(byte_location)
         return [
             CorrelationFunction(
                 correlation=CpaCorrelation(),
@@ -104,7 +109,7 @@ class ChosenRegisterAttack:
                     target=self._target_factory(output_byte),
                     leakage_function=Monobit(bit),
                     byte_location=byte_location,
-                    key_byte_guesses=KeyByteGuesses.from_full256_range(),
+                    key_byte_guesses=guesses,
                 ),
             )
             for output_byte in range(4)
@@ -128,6 +133,7 @@ class ChosenRegisterAttack:
         self,
         groups: list[AttackGroup],
         batch_size: int = 50,
+        on_progress: ProgressCallback | None = None,
     ) -> list[CpaByteResult]:
         """Run several (byte_locations, range_parameters) pairings in one call, e.g.:
 
@@ -144,26 +150,41 @@ class ChosenRegisterAttack:
         Within one group, every byte_location's traces are read ONCE (not once per byte) -- see
         the module docstring. Returns a single flat list of CpaByteResult, in the order the
         groups and their byte_locations were given.
-        """
-        results = []
-        for group in groups:
-            per_byte_functions = {
-                b: self.build_functions(b) for b in group.byte_locations
-            }
-            all_functions = [fn for fns in per_byte_functions.values() for fn in fns]
 
-            trace_statistics_accumulator = TraceStatisticsAccumulator()
+        on_progress(done, total) counts batches across all groups; without it
+        a tqdm bar is shown per group.
+        """
+        batch_lists = []
+        for group in groups:
             trace_range = group.range_parameters.trace_range
             _, batch_range_list = get_progress_batch(
                 batch_size=batch_size,
                 progress_steps=trace_range.count,
                 trace_range=trace_range,
             )
-            for batch_range in tqdm(
-                batch_range_list,
-                desc=f"Bytes {group.byte_locations} ({len(all_functions)} CPAs)",
-                unit="batch",
-            ):
+            batch_lists.append(batch_range_list)
+
+        total = sum(len(batches) for batches in batch_lists)
+        done = 0
+        if on_progress is not None:
+            on_progress(0, total)
+
+        results = []
+        for group, batch_range_list in zip(groups, batch_lists):
+            per_byte_functions = {
+                b: self.build_functions(b) for b in group.byte_locations
+            }
+            all_functions = [fn for fns in per_byte_functions.values() for fn in fns]
+
+            trace_statistics_accumulator = TraceStatisticsAccumulator()
+            batch_iterator = batch_range_list
+            if on_progress is None:
+                batch_iterator = tqdm(
+                    batch_range_list,
+                    desc=f"Bytes {group.byte_locations} ({len(all_functions)} CPAs)",
+                    unit="batch",
+                )
+            for batch_range in batch_iterator:
                 batch = self._project_file_reader.get_batch(
                     batch_range, sample_range=group.range_parameters.sample_range
                 )
@@ -176,6 +197,9 @@ class ChosenRegisterAttack:
                             modeled_leakage=fn.leakage_model.calculate(known_data),
                         )
                     )
+                done += 1
+                if on_progress is not None:
+                    on_progress(done, total)
 
             statistics = trace_statistics_accumulator.compute()
             results.extend(
