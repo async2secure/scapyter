@@ -1,8 +1,11 @@
 import os
+from dataclasses import replace
+
 import h5py
 
 from scapyter.domain.repository.project_file_reader import ProjectFileReader
 from scapyter.domain.value_object import Range, Batch
+from scapyter.infrastructure.h5.trace_scaling import HORIZ_INTERVAL_ATTR, TraceScaling
 
 
 class H5ProjectFileReader(ProjectFileReader):
@@ -12,13 +15,25 @@ class H5ProjectFileReader(ProjectFileReader):
         "key": ["key", "secret_key"],
     }
 
-    def __init__(self, file_path: str):
+    def __init__(self, file_path: str, as_volts: bool = True):
+        """
+        as_volts:
+            If the file stores raw int16 ADC codes (see TraceScaling), return
+            traces converted to volts as float32. Set False to get the raw
+            codes (half the memory). Ignored for files stored as floats.
+        """
         self.file_path = file_path
         if not os.path.exists(file_path):
             raise FileNotFoundError(f"Trace file not found: {file_path}")
 
         self._hf = h5py.File(file_path, "r")
         self._validate_structure()
+        try:
+            self.scaling = TraceScaling.from_attrs(self._hf.attrs)
+        except ValueError:
+            self.close()
+            raise
+        self.as_volts = as_volts and self.scaling is not None
         self._map = self._build_metadata_map()
 
     def _validate_structure(self):
@@ -31,6 +46,7 @@ class H5ProjectFileReader(ProjectFileReader):
     def _build_metadata_map(self) -> dict[str, h5py.Dataset]:
         """Maps logical names to HDF5 datasets."""
         mapping = {}
+        aliased = set()
         meta_group = self._hf["metadata"]
         available_keys = list(meta_group.keys())
 
@@ -39,10 +55,11 @@ class H5ProjectFileReader(ProjectFileReader):
             found = next((a for a in aliases if a in available_keys), None)
             if found:
                 mapping[logical] = meta_group[found]
+                aliased.add(found)
 
         # Map anything else as-is
         for key in available_keys:
-            if key not in mapping.values():
+            if key not in aliased and key not in mapping:
                 mapping[key] = meta_group[key]
 
         return mapping
@@ -78,11 +95,14 @@ class H5ProjectFileReader(ProjectFileReader):
             # metadata_block['plaintext'] = dataset[start:end]
             metadata_block[name] = dataset[trace_range.start : trace_range.end]
 
-        return Batch(
+        batch = Batch(
             indices=range(trace_range.start, trace_range.end),
             traces=samples_block,
             metadata=metadata_block,
         )
+        if self.as_volts:
+            batch = replace(batch, traces=self.scaling.to_volts(batch.traces))
+        return batch
 
     def get_metadata(self, name: str, trace_range: Range):
         """Reads one metadata column without loading any traces."""
@@ -91,6 +111,17 @@ class H5ProjectFileReader(ProjectFileReader):
                 f"Metadata field '{name}' not found. " f"Available: {sorted(self._map)}"
             )
         return self._map[name][trace_range.start : trace_range.end]
+
+    @property
+    def is_raw(self) -> bool:
+        """True if the file stores integer ADC codes with a TraceScaling."""
+        return self.scaling is not None
+
+    @property
+    def horiz_interval(self) -> float | None:
+        """Sample period in seconds, if the file records it."""
+        value = self._hf.attrs.get(HORIZ_INTERVAL_ATTR)
+        return None if value is None else float(value)
 
     @property
     def trace_count(self) -> int:

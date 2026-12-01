@@ -48,9 +48,15 @@ class TraceProcessingService:
 
             output_shape = self.processor.output_shape(input_shape)
 
+            # The reader hands us volts (float32), so the output is a plain
+            # float file. Keep the sample period only if the processor kept
+            # the time axis (e.g. resync), not if it changed it (e.g. FFT).
+            keeps_time_axis = output_shape[1] == input_shape[1]
+
             writer = H5ProjectFileWriter(
                 file_path=self.output_path,
                 total_traces=output_shape[0],
+                horiz_interval=reader.horiz_interval if keeps_time_axis else None,
             )
 
             for start in tqdm(

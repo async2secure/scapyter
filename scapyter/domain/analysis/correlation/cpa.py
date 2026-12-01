@@ -14,6 +14,10 @@ class CpaCorrelation(Correlation):
         self._accM: Optional[np.ndarray] = None
         self._accM2: Optional[np.ndarray] = None
         self._accXM: Optional[np.ndarray] = None
+        # Per-sample shift subtracted from traces before accumulating m^T x,
+        # so that a large DC offset does not cancel catastrophically in the
+        # covariance term. Taken from the first batch's mean.
+        self._shift: Optional[np.ndarray] = None
 
     def _initialize_buffers(self, guess_count: int, sample_count: int) -> None:
         self._accM = np.zeros(guess_count, dtype=np.float64)
@@ -23,6 +27,7 @@ class CpaCorrelation(Correlation):
     def update(self, batch: TraceAndModeledLeakage) -> None:
         if self._accXM is None:
             self._initialize_buffers(batch.guess_count, batch.sample_count)
+            self._shift = batch.traces.mean(axis=0, dtype=np.float64)
 
         m = batch.modeled_leakage
 
@@ -31,14 +36,14 @@ class CpaCorrelation(Correlation):
         self._accM2 += (m * m).sum(axis=0)
 
         # dot product (keep as float64 input assumed upstream)
-        self._accXM += m.T @ batch.traces.astype(np.float64, copy=False)
+        self._accXM += m.T @ (batch.traces.astype(np.float64) - self._shift)
 
     def compute(self, trace_statistics: TraceStatistics) -> np.ndarray:
         mean = trace_statistics.mean
         variance = trace_statistics.variance
         n = trace_statistics.processed_traces
 
-        numerator = (self._accXM / n) - np.outer(self._accM / n, mean)
+        numerator = (self._accXM / n) - np.outer(self._accM / n, mean - self._shift)
         denominator_inner = self._accM2 / n - (self._accM / n) ** 2
         denominator = np.sqrt(np.outer(denominator_inner, variance))
 
