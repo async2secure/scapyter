@@ -1,50 +1,17 @@
-"""Memory planning for long records (tens of millions of samples per trace).
+"""Memory estimates for a run (informational only; nothing is limited).
 
 Two things grow with the record length:
 
 * per-batch working memory: a batch of traces is read, converted to float64
   and copied a few times, so it costs about ``BYTES_PER_BATCH_SAMPLE`` per
-  sample per trace. ``fit_batch_size`` shrinks the batch (down to one trace)
-  so that stays under ``BATCH_BUDGET``.
+  sample per trace.
 * accumulators that live for the whole run: one float64 per sample for each
-  statistic, and for CPA one per sample *per key guess per byte*. These do
-  not shrink with the batch; only a narrower sample range or fewer
-  bytes/guesses help. ``estimate_*`` return the expected peak so the GUI can
-  refuse a run that would not fit.
+  statistic, and for CPA one per sample *per key guess per byte*.
 """
 
-import os
 from dataclasses import dataclass
 
-BATCH_BUDGET = 256 * 2**20  # bytes of per-batch working memory
 BYTES_PER_BATCH_SAMPLE = 48  # float32 read + float64 copies in the services
-DEFAULT_AVAILABLE = 4 * 2**30  # when the OS can't tell us
-USABLE_FRACTION = 0.6  # of available RAM a single run may plan to use
-
-
-def fit_batch_size(requested: int, sample_count: int) -> int:
-    """Largest batch <= requested whose working memory fits BATCH_BUDGET."""
-    per_trace = max(sample_count, 1) * BYTES_PER_BATCH_SAMPLE
-    return max(1, min(requested, BATCH_BUDGET // per_trace))
-
-
-def available_memory() -> int:
-    """Bytes of RAM currently available (MemAvailable on Linux)."""
-    try:
-        with open("/proc/meminfo") as meminfo:
-            for line in meminfo:
-                if line.startswith("MemAvailable:"):
-                    return int(line.split()[1]) * 1024
-    except OSError:
-        pass
-    try:
-        return os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
-    except (ValueError, OSError, AttributeError):
-        return DEFAULT_AVAILABLE
-
-
-def memory_limit() -> int:
-    return int(available_memory() * USABLE_FRACTION)
 
 
 @dataclass(frozen=True)
@@ -58,7 +25,7 @@ class MemoryEstimate:
 
 
 def _batch_bytes(batch_size: int, sample_count: int) -> int:
-    return fit_batch_size(batch_size, sample_count) * sample_count * BYTES_PER_BATCH_SAMPLE
+    return batch_size * sample_count * BYTES_PER_BATCH_SAMPLE
 
 
 def estimate_tvla(sample_count: int, batch_size: int) -> MemoryEstimate:

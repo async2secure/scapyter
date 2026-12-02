@@ -21,6 +21,7 @@ import argparse
 import asyncio
 import io
 import threading
+import time
 from pathlib import Path
 
 import numpy as np
@@ -592,6 +593,23 @@ class TraceViewer(TracePreview):
 # ---------------------------------------------------------------------- #
 # Analysis tabs
 # ---------------------------------------------------------------------- #
+def format_duration(seconds: float) -> str:
+    """``75`` -> ``"1:15"``, ``3725`` -> ``"1:02:05"``."""
+    seconds = max(0, int(round(seconds)))
+    hours, rest = divmod(seconds, 3600)
+    minutes, secs = divmod(rest, 60)
+    return f"{hours}:{minutes:02d}:{secs:02d}" if hours else f"{minutes}:{secs:02d}"
+
+
+def progress_status(fraction: float, elapsed: float) -> str:
+    """Percent done, elapsed time and ETA (extrapolated from the rate so far)."""
+    text = f"{fraction:.0%} · elapsed {format_duration(elapsed)}"
+    if fraction <= 0:
+        return text + " · ETA estimating…"
+    remaining = elapsed * (1 - fraction) / fraction
+    return text + f" · ETA {format_duration(remaining)}"
+
+
 class AnalysisTab(pn.viewable.Viewer):
     """Common run/cancel/progress, config save/load and notebook export."""
 
@@ -612,6 +630,7 @@ class AnalysisTab(pn.viewable.Viewer):
         self.progress = pn.indicators.Progress(
             value=0, max=1000, visible=False, sizing_mode="stretch_width", bar_color="primary"
         )
+        self.progress_text = pn.pane.Markdown(visible=False, margin=(0, 10))
         self.message = pn.pane.Alert(visible=False, sizing_mode="stretch_width")
 
         self.save_config = pn.widgets.FileDownload(
@@ -636,6 +655,7 @@ class AnalysisTab(pn.viewable.Viewer):
 
         self._cancel = threading.Event()
         self._fraction = 0.0
+        self._started = 0.0
         self._poller = None
 
         self.memory_note = pn.pane.Markdown(margin=(0, 10))
@@ -684,18 +704,7 @@ class AnalysisTab(pn.viewable.Viewer):
         return config
 
     def config_from_widgets(self) -> AnalysisConfig:
-        config = self._build_from_widgets()
-        needed = estimate_memory(config, self.state.trace_count, self.state.sample_count).total
-        limit = memory.memory_limit()
-        if needed > limit:
-            raise ValueError(
-                f"This run needs about {memory.format_bytes(needed)} of memory but only "
-                f"{memory.format_bytes(limit)} can be used. {self.memory_advice()}"
-            )
-        return config
-
-    def memory_advice(self) -> str:
-        return "Select a narrower sample range on the traces above."
+        return self._build_from_widgets()
 
     def memory_widgets(self) -> list:
         """Widgets whose values change the memory a run needs."""
@@ -708,15 +717,7 @@ class AnalysisTab(pn.viewable.Viewer):
         except Exception:
             self.memory_note.object = ""
             return
-        limit = memory.memory_limit()
-        samples = config.resolve_ranges(self.state.trace_count, self.state.sample_count).sample_count
-        batch = memory.fit_batch_size(config.batch_size, samples)
-        text = f"Memory ≈ {memory.format_bytes(estimate.total)} (limit {memory.format_bytes(limit)})"
-        if batch < config.batch_size:
-            text += f" · long traces: reading {batch} trace(s) per batch"
-        if estimate.total > limit:
-            text = "⚠️ " + text + " — too much. " + self.memory_advice()
-        self.memory_note.object = text
+        self.memory_note.object = f"Memory ≈ {memory.format_bytes(estimate.total)}"
 
     def set_config(self, config: AnalysisConfig) -> None:
         """Fill the form from a config, loading its trace file if needed."""
@@ -771,7 +772,9 @@ class AnalysisTab(pn.viewable.Viewer):
         self._fraction = done / total if total else 1.0
 
     def _sync_progress(self) -> None:
-        self.progress.value = int(self._fraction * self.progress.max)
+        fraction = self._fraction
+        self.progress.value = int(fraction * self.progress.max)
+        self.progress_text.object = progress_status(fraction, time.monotonic() - self._started)
 
     def _on_cancel(self, event=None) -> None:
         self._cancel.set()
@@ -781,8 +784,10 @@ class AnalysisTab(pn.viewable.Viewer):
         self.run_button.disabled = running
         self.cancel_button.disabled = not running
         self.progress.visible = running
+        self.progress_text.visible = running
         if running:
             self.progress.value = 0
+            self.progress_text.object = progress_status(0.0, 0.0)
 
     async def _on_run(self, event=None) -> None:
         try:
@@ -793,6 +798,7 @@ class AnalysisTab(pn.viewable.Viewer):
 
         self._cancel.clear()
         self._fraction = 0.0
+        self._started = time.monotonic()
         self._set_running(True)
         self._show_message(f"Running {self.analysis_name.upper()}…", "info")
         self.results.clear()
@@ -848,6 +854,7 @@ class AnalysisTab(pn.viewable.Viewer):
             ),
             self.memory_note,
             self.progress,
+            self.progress_text,
             self.message,
             self.results,
             sizing_mode="stretch_width",
@@ -1046,12 +1053,6 @@ class CpaTab(AnalysisTab):
     def memory_widgets(self):
         return [self.byte_locations, self.key_guesses, self.known_key.text]
 
-    def memory_advice(self) -> str:
-        return (
-            "Select a narrower sample range on the traces above, attack fewer key "
-            "bytes, or test fewer key guesses."
-        )
-
     def build_config(self, **common) -> CpaConfig:
         return CpaConfig(
             **common,
@@ -1230,12 +1231,6 @@ class ChosenTab(AnalysisTab):
 
     def memory_widgets(self):
         return [self.groups, self.mode, self.key_guesses, self.known_key.text]
-
-    def memory_advice(self) -> str:
-        return (
-            "Select a narrower sample range on the traces above, put fewer key bytes "
-            "in each block, or test fewer key guesses."
-        )
 
     def build_config(self, **common) -> ChosenConfig:
         mode = CHOSEN_MODES[self.mode.value]

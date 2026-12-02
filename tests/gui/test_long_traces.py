@@ -136,10 +136,7 @@ def test_stacked_mean_and_selection_with_file_source(app):
     assert (app.tvla.ranges.sample_start.value, app.tvla.ranges.sample_end.value) == (1000, 5000)
 
 
-def test_memory_note_mentions_smaller_batches(app, monkeypatch):
-    from scapyter.application import memory
-
-    monkeypatch.setattr(memory, "BATCH_BUDGET", 300_000 * memory.BYTES_PER_BATCH_SAMPLE * 3)
+def test_memory_note_does_not_shrink_batches(app):
     tab = app.tvla
     tab._update_memory_note()
-    assert "reading 3 trace(s) per batch" in tab.memory_note.object
+    assert "per batch" not in tab.memory_note.object

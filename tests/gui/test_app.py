@@ -202,22 +202,11 @@ def test_tvla_group_field_follows_file(aes_file, tvla_file):
     assert app.tvla.group_field.options == ["plaintext"]
 
 
-def test_cpa_refuses_runs_that_need_too_much_memory(aes_file, monkeypatch):
-    from scapyter.application import memory
-
-
-    monkeypatch.setattr(memory, "memory_limit", lambda: int(4.5 * 2**20))  # 60 samples ~6.4 MB, 30 ~3.2 MB
+def test_cpa_memory_note_has_no_limit(aes_file):
     tab = ScapyterApp(aes_file).cpa
     tab._update_memory_note()
-    assert tab.memory_note.object.startswith("⚠️")
-    run(tab)
-    assert tab.message.alert_type == "danger"
-    assert "test fewer key guesses" in tab.message.object
-
-    tab.ranges.sample_end.value = 30  # halve the samples
-    assert not tab.memory_note.object.startswith("⚠️")
-    run(tab)
-    assert tab.report is not None
+    assert tab.memory_note.object.startswith("Memory ≈")
+    assert "limit" not in tab.memory_note.object
 
 
 def test_key_guesses_input_flows_into_config(aes_file):
@@ -235,3 +224,27 @@ def test_key_guesses_input_flows_into_config(aes_file):
     other = ScapyterApp(aes_file).cpa
     other.load_config.value = config.to_json().encode()
     assert other.key_guesses.value == "known+3"
+
+
+def test_progress_status_shows_elapsed_and_eta():
+    from scapyter.gui.app import format_duration, progress_status
+
+    assert format_duration(75) == "1:15"
+    assert format_duration(3725) == "1:02:05"
+    assert progress_status(0.0, 3) == "0% · elapsed 0:03 · ETA estimating…"
+    # a quarter done in 30 s -> 90 s left
+    assert progress_status(0.25, 30) == "25% · elapsed 0:30 · ETA 1:30"
+
+
+def test_progress_text_updates_while_running(aes_file, monkeypatch):
+    import scapyter.gui.app as app_module
+
+    tab = ScapyterApp(aes_file).tvla
+    tab._set_running(True)
+    assert tab.progress_text.visible
+    monkeypatch.setattr(app_module.time, "monotonic", lambda: tab._started + 20)
+    tab._fraction = 0.5
+    tab._sync_progress()
+    assert tab.progress_text.object == "50% · elapsed 0:20 · ETA 0:20"
+    tab._set_running(False)
+    assert not tab.progress_text.visible

@@ -31,10 +31,7 @@ from scapyter.application.memory import (
     MemoryEstimate,
     estimate_cpa,
     estimate_tvla,
-    fit_batch_size,
-    format_bytes,
 )
-from scapyter.application import memory as _memory
 from scapyter.application.trace.trace_batch_service import TraceBatchService
 from scapyter.domain.analysis.correlation.cpa import CpaCorrelation
 from scapyter.domain.analysis.correlation.key_ranking import (
@@ -88,12 +85,9 @@ class TvlaReport:
 def run_tvla(
     config: TvlaConfig,
     on_progress: ProgressCallback | None = None,
-    check_memory: bool = True,
 ) -> TvlaReport:
     with H5ProjectFileReader(config.file_path) as reader:
         range_parameters = config.resolve_ranges(reader.trace_count, reader.sample_count)
-        if check_memory:
-            ensure_fits(config, reader.trace_count, reader.sample_count)
 
         fixed_value = config.fixed_value_bytes
         service = TvlaService(
@@ -103,7 +97,7 @@ def run_tvla(
             fixed_value=None if fixed_value is None else np.frombuffer(fixed_value, np.uint8),
         )
         result = service.calculate(
-            batch_size=fit_batch_size(config.batch_size, range_parameters.sample_count),
+            batch_size=config.batch_size,
             on_progress=on_progress,
         )
 
@@ -189,12 +183,9 @@ def build_correlation_functions(config: CpaConfig) -> list[CorrelationFunction]:
 def run_cpa(
     config: CpaConfig,
     on_progress: ProgressCallback | None = None,
-    check_memory: bool = True,
 ) -> CpaReport:
     with H5ProjectFileReader(config.file_path) as reader:
         range_parameters = config.resolve_ranges(reader.trace_count, reader.sample_count)
-        if check_memory:
-            ensure_fits(config, reader.trace_count, reader.sample_count)
 
         service = MultiCorrelationService(
             trace_batch_service=TraceBatchService(range_parameters, reader),
@@ -202,7 +193,7 @@ def run_cpa(
         )
         results = service.run(
             build_correlation_functions(config),
-            batch_size=fit_batch_size(config.batch_size, range_parameters.sample_count),
+            batch_size=config.batch_size,
             on_progress=on_progress,
         )
 
@@ -274,14 +265,11 @@ def detect_chosen_groups(
 def run_chosen(
     config: ChosenConfig,
     on_progress: ProgressCallback | None = None,
-    check_memory: bool = True,
 ) -> ChosenReport:
     mode = config.mode_info
     with H5ProjectFileReader(config.file_path) as reader:
         range_parameters = config.resolve_ranges(reader.trace_count, reader.sample_count)
         config.check_groups_fit(reader.trace_count)
-        if check_memory:
-            ensure_fits(config, reader.trace_count, reader.sample_count)
 
         groups = config.groups or tuple(
             detect_chosen_groups(
@@ -306,7 +294,7 @@ def run_chosen(
                 )
                 for group in groups
             ],
-            batch_size=fit_batch_size(config.batch_size, range_parameters.sample_count),
+            batch_size=config.batch_size,
             on_progress=on_progress,
         )
 
@@ -341,22 +329,3 @@ def estimate_memory(config: AnalysisConfig, trace_count: int, sample_count: int)
     raise TypeError(f"No memory estimate for {type(config).__name__}")
 
 
-class NotEnoughMemory(ValueError):
-    """A run would need more memory than is available."""
-
-
-def ensure_fits(config: AnalysisConfig, trace_count: int, sample_count: int) -> None:
-    """Raise NotEnoughMemory if ``config`` would not fit in available RAM.
-
-    Pass ``check_memory=False`` to the run_* functions to skip this (e.g.
-    when swap or a later free-up is expected).
-    """
-    needed = estimate_memory(config, trace_count, sample_count).total
-    limit = _memory.memory_limit()
-    if needed > limit:
-        raise NotEnoughMemory(
-            f"This run needs about {format_bytes(needed)} of memory but only "
-            f"{format_bytes(limit)} can be used. Narrow the sample range"
-            + ("" if isinstance(config, TvlaConfig) else ", attack fewer bytes or test fewer key guesses")
-            + "."
-        )
