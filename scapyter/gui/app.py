@@ -55,6 +55,7 @@ from scapyter.application.config import (
 )
 from scapyter.application.notebook_export import config_to_notebook, notebook_to_bytes
 from scapyter.domain.analysis.correlation.key_ranking import ranked_candidates
+from scapyter.domain.key_scheduler import key_rounds, round_keys
 from scapyter.domain.progress import AnalysisCancelled
 from scapyter.domain.value_object import Range
 from scapyter.gui.plotting import (
@@ -1283,6 +1284,104 @@ class ChosenTab(AnalysisTab):
 
 
 # ---------------------------------------------------------------------- #
+# AES key schedule
+# ---------------------------------------------------------------------- #
+def _round_label(key_length: int, key_round: int) -> str:
+    if key_length == 32:
+        return f"K{key_round} | K{key_round + 1}" + (" (master)" if key_round == 0 else "")
+    return f"K{key_round}" + (" (master)" if key_round == 0 else "")
+
+
+class KeyScheduleTab(pn.viewable.Viewer):
+    """Expand an AES-128/256 key (or a recovered round key) into every round key."""
+
+    def __init__(self, state: ProjectState, **params):
+        super().__init__(**params)
+        self.key = KeyInput(state, label="Key (hex, 16 or 32 bytes)", width=480)
+        self.key_round = pn.widgets.Select(
+            label="The key is",
+            options={_round_label(16, r): r for r in key_rounds(16)},
+            value=0,
+            width=180,
+            description="Which round key(s) you entered: the master key, or e.g. "
+            "the last round key recovered by a CPA on the ciphertext.",
+        )
+        self.message = pn.pane.Alert(visible=False, sizing_mode="stretch_width")
+        self.table = pn.widgets.Tabulator(
+            pd.DataFrame(columns=["Round", "Round key"]),
+            show_index=False,
+            disabled=True,
+            visible=False,
+            layout="fit_data_table",
+        )
+        self.master = pn.pane.Markdown(margin=(0, 10))
+        self.key.text.param.watch(self._update, "value")
+        self.key_round.param.watch(self._update, "value")
+
+    def _parse(self, text: str) -> bytes:
+        cleaned = "".join(text.split()).replace(":", "").replace(",", "")
+        if cleaned.lower().startswith("0x"):
+            cleaned = cleaned[2:]
+        try:
+            key = bytes.fromhex(cleaned)
+        except ValueError:
+            raise ValueError("The key must be hex digits.") from None
+        if len(key) not in (16, 32):
+            raise ValueError(
+                f"The key is {len(key)} bytes: AES-128 needs 16, AES-256 needs 32."
+            )
+        return key
+
+    def _set_round_options(self, key_length: int) -> None:
+        options = {_round_label(key_length, r): r for r in key_rounds(key_length)}
+        if self.key_round.options != options:
+            value = self.key_round.value
+            self.key_round.options = options
+            if value not in options.values():
+                self.key_round.value = 0
+
+    def _clear(self) -> None:
+        self.table.visible = False
+        self.master.object = ""
+
+    def _update(self, event=None) -> None:
+        text = (self.key.text.value or "").strip()
+        self.message.visible = False
+        if not text:
+            self._clear()
+            return
+        try:
+            key = self._parse(text)
+            self._set_round_options(len(key))
+            keys = round_keys(key, self.key_round.value)
+        except ValueError as exc:
+            self._clear()
+            self.message.object = str(exc)
+            self.message.alert_type = "warning"
+            self.message.visible = True
+            return
+        size = "AES-128" if len(key) == 16 else "AES-256"
+        master = keys[0] + keys[1] if len(key) == 32 else keys[0]
+        self.master.object = f"**{size}** master key: `{master.hex(' ').upper()}`"
+        self.table.value = pd.DataFrame(
+            {
+                "Round": [f"K{r}" for r in range(len(keys))],
+                "Round key": [k.hex(" ").upper() for k in keys],
+            }
+        )
+        self.table.visible = True
+
+    def __panel__(self):
+        return pn.Column(
+            pn.Row(self.key.row(), self.key_round, align="end"),
+            self.message,
+            self.master,
+            self.table,
+            sizing_mode="stretch_width",
+        )
+
+
+# ---------------------------------------------------------------------- #
 # The app
 # ---------------------------------------------------------------------- #
 class ScapyterApp(pn.viewable.Viewer):
@@ -1294,6 +1393,7 @@ class ScapyterApp(pn.viewable.Viewer):
         self.tvla = TvlaTab(self.state)
         self.cpa = CpaTab(self.state)
         self.chosen = ChosenTab(self.state)
+        self.key_schedule = KeyScheduleTab(self.state)
         if file_path:
             self.project.load(str(file_path))
 
@@ -1306,6 +1406,7 @@ class ScapyterApp(pn.viewable.Viewer):
                 ("TVLA", self.tvla),
                 ("CPA", self.cpa),
                 ("Chosen input", self.chosen),
+                ("Key schedule", self.key_schedule),
                 dynamic=False,
                 sizing_mode="stretch_width",
             ),
