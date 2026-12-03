@@ -45,6 +45,7 @@ from scapyter.domain.targets.targets import (
     Target,
 )
 from scapyter.domain.value_object import (
+    field_name,
     CpaByteResult,
     DataSource,
     KeyByteGuesses,
@@ -60,7 +61,7 @@ class ChosenRegisterAttack:
     def __init__(
         self,
         project_file_reader: ProjectFileReader,
-        data_source: DataSource,
+        data_source: DataSource | str,
         target_factory: Callable[[int], Target],
         key_guesses: Callable[[int], KeyByteGuesses] | None = None,
     ):
@@ -188,7 +189,7 @@ class ChosenRegisterAttack:
                 batch = self._project_file_reader.get_batch(
                     batch_range, sample_range=group.range_parameters.sample_range
                 )
-                known_data = batch.metadata[self._data_source.value]
+                known_data = batch.metadata[field_name(self._data_source)]
                 trace_statistics_accumulator.update(batch.traces)
                 for fn in all_functions:
                     fn.correlation.update(
@@ -249,7 +250,7 @@ class ChosenRegisterAttack:
                 batch = self._project_file_reader.get_batch(
                     batch_range, sample_range=group.range_parameters.sample_range
                 )
-                known_data = batch.metadata[self._data_source.value]
+                known_data = batch.metadata[field_name(self._data_source)]
                 trace_statistics_accumulator.update(batch.traces)
                 for fn in all_functions:
                     fn.correlation.update(

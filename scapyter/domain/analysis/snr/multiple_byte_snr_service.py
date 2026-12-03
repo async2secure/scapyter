@@ -5,7 +5,7 @@ from scapyter.domain.targets.targets import Target
 from scapyter.domain.progress import ProgressCallback, track
 from scapyter.domain.progress_range.progress_range import get_progress_batch
 from scapyter.domain.repository.project_file_reader import ProjectFileReader
-from scapyter.domain.value_object import RangeParameters, DataSource
+from scapyter.domain.value_object import RangeParameters, DataSource, field_name
 
 
 class MultiByteSnrService:
@@ -15,7 +15,7 @@ class MultiByteSnrService:
         known_key_bytes: dict[int, int],
         leakage_model: Target,
         project_file_reader: ProjectFileReader,
-        data_source: DataSource,
+        data_source: DataSource | str,
     ):
         self._byte_locations = list(known_key_bytes.keys())
         self._range_parameters = range_parameters
@@ -53,7 +53,7 @@ class MultiByteSnrService:
                 ),
             )
 
-            known_data = batch.metadata[self._data_source.value]
+            known_data = batch.metadata[field_name(self._data_source)]
 
             # Reuse same traces
             for byte in self._byte_locations:

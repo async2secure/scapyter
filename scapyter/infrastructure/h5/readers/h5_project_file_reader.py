@@ -2,6 +2,7 @@ import os
 from dataclasses import replace
 
 import h5py
+import numpy as np
 
 from scapyter.domain.repository.project_file_reader import ProjectFileReader
 from scapyter.domain.value_object import Range, Batch
@@ -111,6 +112,16 @@ class H5ProjectFileReader(ProjectFileReader):
                 f"Metadata field '{name}' not found. " f"Available: {sorted(self._map)}"
             )
         return self._map[name][trace_range.start : trace_range.end]
+
+    def metadata_layout(self, name: str) -> tuple[str, tuple[int, ...], np.dtype]:
+        """(name stored in the file, shape per trace, dtype) of a metadata
+        field, without reading it."""
+        if name not in self._map:
+            raise ValueError(
+                f"Metadata field '{name}' not found. " f"Available: {sorted(self._map)}"
+            )
+        dataset = self._map[name]
+        return dataset.name.rsplit("/", 1)[-1], tuple(dataset.shape[1:]), dataset.dtype
 
     @property
     def metadata_names(self) -> list[str]:

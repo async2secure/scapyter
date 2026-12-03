@@ -39,6 +39,7 @@ from scapyter.application.analysis_runner import (
     CpaReport,
     KeyRecoveryReport,
     ResyncReport,
+    SnrReport,
     TvlaReport,
     detect_chosen_groups,
     estimate_memory,
@@ -47,6 +48,7 @@ from scapyter.application.analysis_runner import (
     run_chosen,
     run_cpa,
     run_resync,
+    run_snr,
     run_tvla,
 )
 from scapyter.application.chosen_modes import CHOSEN_MODES
@@ -60,9 +62,17 @@ from scapyter.application.config import (
     CpaConfig,
     RESYNC_PAD_MODES,
     ResyncConfig,
+    SnrConfig,
     TvlaConfig,
     config_from_json,
     default_resync_output,
+)
+from scapyter.application.metadata_inspection import (
+    describe_columns,
+    field_layout,
+    format_values,
+    inspect_metadata,
+    layout_problem,
 )
 from scapyter.application.notebook_export import config_to_notebook, notebook_to_bytes
 from scapyter.application.results_io import load_report, save_report
@@ -75,6 +85,7 @@ from scapyter.gui.plotting import (
     correlation_figure,
     histogram_figure,
     peak_correlation_figure,
+    snr_figure,
     trace_figure,
     tvla_figure,
 )
@@ -97,6 +108,7 @@ class ProjectState(param.Parameterized):
     trace_count = param.Integer(default=0)
     sample_count = param.Integer(default=0)
     metadata_fields = param.List(default=[])
+    metadata_layouts = param.Dict(default={})  # name -> FieldLayout (no values read)
     is_raw = param.Boolean(default=False)
     horiz_interval = param.Number(default=None, allow_None=True)
     # set when file_path is a resync alignment file: the trace file it
@@ -120,6 +132,7 @@ class ProjectState(param.Parameterized):
                 trace_count=reader.trace_count,
                 sample_count=reader.sample_count,
                 metadata_fields=fields,
+                metadata_layouts={name: field_layout(reader, name) for name in fields},
                 is_raw=reader.is_raw,
                 horiz_interval=reader.horiz_interval,
                 aligned_source="",
@@ -453,6 +466,208 @@ class KeyInput:
 
     def row(self):
         return pn.Row(self.text, self.from_file, margin=0)
+
+
+class KnownDataInput:
+    """Picks the metadata field holding the known data (plaintext, ciphertext,
+    or any other field of bytes that fits the target and key bytes)."""
+
+    def __init__(self, state: ProjectState, target: pn.widgets.Select, byte_locations):
+        self.state = state
+        self.target = target
+        self.byte_locations = byte_locations
+        self.select = pn.widgets.Select(
+            label="Known data",
+            options=list(DATA_SOURCES),
+            value=DATA_SOURCES[0],
+            width=160,
+            description=(
+                "Metadata field fed to the target: any field of bytes (0-255) with "
+                "a column for every attacked byte. See the Traces tab for what each "
+                "field holds."
+            ),
+        )
+        self.note = pn.pane.Markdown(margin=(0, 10), styles={"font-size": "0.85em"})
+        state.param.watch(self.refresh, "metadata_layouts")
+        target.param.watch(self.refresh, "value")
+        byte_locations.param.watch(self.refresh, "value")
+        self.refresh()
+
+    def usable_fields(self) -> tuple[list[str], dict[str, str]]:
+        """Fields that fit the target and bytes, and why the others don't."""
+        bytes_ = self.byte_locations.value or [0]
+        usable, rejected = [], {}
+        for name, layout in self.state.metadata_layouts.items():
+            problem = layout_problem(layout, self.target.value, bytes_)
+            if problem is None:
+                usable.append(name)
+            else:
+                rejected[name] = problem
+        preferred = [f for f in DATA_SOURCES if f in usable]
+        return preferred + sorted(f for f in usable if f not in preferred), rejected
+
+    def refresh(self, event=None) -> None:
+        if not self.state.loaded:
+            self.select.options = list(DATA_SOURCES)
+            self.note.object = ""
+            return
+        usable, rejected = self.usable_fields()
+        current = self.select.value
+        self.select.options = usable
+        if current in usable:
+            self.select.value = current
+        elif usable:
+            self.select.value = usable[0]
+        if not usable:
+            self.note.object = "⚠️ No metadata field can be the known data for this target and these bytes."
+        elif rejected:
+            self.note.object = "Not usable as known data here: " + "; ".join(
+                f"`{name}` {why}" for name, why in sorted(rejected.items())
+            )
+        else:
+            self.note.object = ""
+
+    @property
+    def value(self) -> str:
+        if self.select.value is None:
+            raise ValueError("No metadata field can be the known data; see the note below the form.")
+        return self.select.value
+
+    @value.setter
+    def value(self, name: str) -> None:
+        # a config may name a field this file lacks; show it, the run explains
+        if name not in self.select.options:
+            self.select.options = [*self.select.options, name]
+        self.select.value = name
+
+
+# ---------------------------------------------------------------------- #
+# Metadata inspector
+# ---------------------------------------------------------------------- #
+INSPECT_DEFAULT_TRACES = 100_000
+
+
+class MetadataInspector(pn.viewable.Viewer):
+    """What each metadata field holds: shape, type, range, which bytes vary,
+    and the values of a few traces. Reads metadata only, never traces."""
+
+    def __init__(self, state: ProjectState, **params):
+        super().__init__(**params)
+        self.state = state
+        self.scan_start = pn.widgets.IntInput(label="Scan from trace", value=0, start=0, width=130)
+        self.scan_count = pn.widgets.IntInput(
+            label="Traces to scan", value=INSPECT_DEFAULT_TRACES, start=1, width=130
+        )
+        self.scan_button = pn.widgets.Button(label="Scan", width=90, align="end")
+        self.summary = pn.Column(sizing_mode="stretch_width")
+        self.view_start = pn.widgets.IntInput(label="Show from trace", value=0, start=0, width=130)
+        self.view_count = pn.widgets.IntInput(label="Traces", value=10, start=1, end=1000, width=90)
+        self.values = pn.Column(sizing_mode="stretch_width")
+        self.message = pn.pane.Alert(visible=False, sizing_mode="stretch_width")
+        self.infos = []
+
+        self.scan_button.on_click(self.scan)
+        for widget in (self.view_start, self.view_count):
+            widget.param.watch(self.show_values, "value")
+        state.param.watch(self._on_file, "file_path")
+        self._on_file()
+
+    def _on_file(self, event=None) -> None:
+        self.scan_start.value = 0
+        self.scan_count.value = min(INSPECT_DEFAULT_TRACES, max(self.state.trace_count, 1))
+        self.view_start.value = 0
+        self.scan()
+        self.show_values()
+
+    def _scan_range(self) -> Range:
+        n = self.state.trace_count
+        start = min(self.scan_start.value, max(n - 1, 0))
+        return Range(start, min(n, start + self.scan_count.value))
+
+    def scan(self, event=None) -> None:
+        if not self.state.loaded:
+            self.summary[:] = [pn.pane.Markdown("No file loaded.")]
+            return
+        scan = self._scan_range()
+        try:
+            with open_project_file(self.state.file_path) as reader:
+                self.infos = inspect_metadata(reader, scan)
+        except Exception as exc:
+            self._show_message(f"Could not read the metadata: {exc}", "danger")
+            return
+        self.message.visible = False
+        rows = []
+        for info in self.infos:
+            layout = info.layout
+            problem = layout_problem(layout, "SboxOutput", range(16))
+            rows.append(
+                {
+                    "field": info.name,
+                    "stored as": layout.stored_name if layout.stored_name != info.name else "",
+                    "per trace": "1 value"
+                    if not layout.shape
+                    else f"{layout.width} values"
+                    if len(layout.shape) == 1
+                    else " × ".join(map(str, layout.shape)),
+                    "type": str(layout.dtype),
+                    "range": ""
+                    if info.minimum is None
+                    else f"{info.minimum:g} – {info.maximum:g}",
+                    "varying columns": describe_columns(info.varying_columns, layout.width),
+                    "distinct rows": "" if info.distinct is None else f"{info.distinct:,}",
+                    "known data (16 bytes)": "yes" if problem is None else f"no: {problem}",
+                }
+            )
+        whole = scan == Range(0, self.state.trace_count)
+        scope = (
+            f"all {scan.count:,} traces"
+            if whole
+            else f"traces {scan.start:,}–{scan.end:,} of {self.state.trace_count:,}"
+        )
+        self.summary[:] = [
+            pn.pane.Markdown(
+                f"Statistics over {scope}. *Varying columns* change between "
+                "traces (random or chosen); the others are fixed. One distinct row "
+                "means the field is constant. Fields of bytes with enough columns "
+                "can be picked as **Known data** in the CPA and SNR tabs."
+            ),
+            pn.pane.DataFrame(pd.DataFrame(rows), index=False, sizing_mode="stretch_width"),
+        ]
+
+    def show_values(self, event=None) -> None:
+        if not self.state.loaded:
+            self.values[:] = []
+            return
+        n = self.state.trace_count
+        start = min(self.view_start.value, max(n - 1, 0))
+        shown = Range(start, min(n, start + self.view_count.value))
+        try:
+            with open_project_file(self.state.file_path) as reader:
+                table = {"trace": list(range(shown.start, shown.end))}
+                for name in reader.metadata_names:
+                    table[name] = format_values(reader.get_metadata(name, shown))
+        except Exception as exc:
+            self._show_message(f"Could not read the metadata: {exc}", "danger")
+            return
+        self.values[:] = [
+            pn.pane.DataFrame(pd.DataFrame(table), index=False, sizing_mode="stretch_width")
+        ]
+
+    def _show_message(self, text: str, kind: str) -> None:
+        self.message.object = text
+        self.message.alert_type = kind
+        self.message.visible = True
+
+    def __panel__(self):
+        return pn.Column(
+            pn.Row(self.scan_start, self.scan_count, self.scan_button),
+            self.message,
+            self.summary,
+            pn.pane.Markdown("**Values per trace** (bytes in hex)"),
+            pn.Row(self.view_start, self.view_count),
+            self.values,
+            sizing_mode="stretch_width",
+        )
 
 
 # ---------------------------------------------------------------------- #
@@ -1203,7 +1418,6 @@ class CpaTab(AnalysisTab):
     config_type = CpaConfig
 
     def __init__(self, state: ProjectState, **params):
-        self.data_source = pn.widgets.Select(label="Known data", options=list(DATA_SOURCES), width=120)
         self.target = pn.widgets.Select(label="Target", options=list(TARGETS), value="SboxOutput", width=230)
         self.leakage_function = pn.widgets.Select(
             label="Leakage model", options=list(LEAKAGE_FUNCTIONS), value="HammingWeight", width=150
@@ -1214,6 +1428,7 @@ class CpaTab(AnalysisTab):
             value=list(range(16)),
             width=330,
         )
+        self.data_source = KnownDataInput(state, self.target, self.byte_locations)
         self.known_key = KeyInput(state, "Known key (hex)")
         self.key_guesses = key_guess_input()
         self.view = KeyRecoveryView()
@@ -1230,7 +1445,7 @@ class CpaTab(AnalysisTab):
 
     def option_widgets(self):
         return [
-            self.data_source,
+            self.data_source.select,
             self.target,
             self.leakage_function,
             self.byte_locations,
@@ -1240,6 +1455,9 @@ class CpaTab(AnalysisTab):
 
     def memory_widgets(self):
         return [self.byte_locations, self.key_guesses, self.known_key.text]
+
+    def extra_sections(self) -> list:
+        return [self.data_source.note]
 
     def build_config(self, **common) -> CpaConfig:
         return CpaConfig(
@@ -1253,10 +1471,10 @@ class CpaTab(AnalysisTab):
         )
 
     def apply_config(self, config: CpaConfig) -> None:
-        self.data_source.value = config.data_source
         self.target.value = config.target
         self.leakage_function.value = config.leakage_function
         self.byte_locations.value = list(config.byte_locations)
+        self.data_source.value = config.data_source
         self.known_key.value = config.known_key
         self.key_guesses.value = config.key_guesses
 
@@ -1265,6 +1483,117 @@ class CpaTab(AnalysisTab):
 
     def show_report(self, report: CpaReport) -> None:
         self.results[:] = self.view.show(report)
+
+
+class SnrTab(AnalysisTab):
+    """SNR of each key byte's intermediate value: where in the trace it leaks."""
+
+    analysis_name = "snr"
+    config_type = SnrConfig
+
+    def __init__(self, state: ProjectState, **params):
+        self.target = pn.widgets.Select(label="Target", options=list(TARGETS), value="SboxOutput", width=230)
+        self.leakage_function = pn.widgets.Select(
+            label="Group by",
+            options={"Value (256 classes)": "Value", "Hamming weight (9 classes)": "HammingWeight"},
+            value="Value",
+            width=210,
+            description=(
+                "Value: one class per byte value, finds where the byte is handled "
+                "(for S-box targets this doesn't depend on the key). Hamming "
+                "weight: fewer classes, needs fewer traces, and does depend on the key."
+            ),
+        )
+        self.byte_locations = pn.widgets.MultiChoice(
+            label="Key bytes", options=list(range(16)), value=list(range(16)), width=330
+        )
+        self.data_source = KnownDataInput(state, self.target, self.byte_locations)
+        self.known_key = KeyInput(state, "Known key (hex, required)")
+        self.highlight = pn.widgets.Select(label="Highlight", options={"All bytes": None}, width=140)
+        self.highlight.param.watch(self._redraw, "value")
+        self.plot = pn.Column(sizing_mode="stretch_width")
+        super().__init__(state, **params)
+
+    def option_widgets(self):
+        return [
+            self.data_source.select,
+            self.target,
+            self.leakage_function,
+            self.byte_locations,
+            self.known_key.row(),
+        ]
+
+    def memory_widgets(self):
+        return [self.byte_locations, self.leakage_function]
+
+    def extra_sections(self) -> list:
+        return [self.data_source.note]
+
+    def build_config(self, **common) -> SnrConfig:
+        return SnrConfig(
+            **common,
+            data_source=self.data_source.value,
+            target=self.target.value,
+            leakage_function=self.leakage_function.value,
+            byte_locations=tuple(sorted(self.byte_locations.value)),
+            known_key=self.known_key.value,
+        )
+
+    def apply_config(self, config: SnrConfig) -> None:
+        self.target.value = config.target
+        self.leakage_function.value = config.leakage_function
+        self.byte_locations.value = list(config.byte_locations)
+        self.data_source.value = config.data_source
+        self.known_key.value = config.known_key
+
+    def run_analysis(self, config, on_progress) -> SnrReport:
+        return run_snr(config, on_progress=on_progress)
+
+    def show_report(self, report: SnrReport) -> None:
+        bytes_ = sorted(report.snr)
+        peaks = {b: report.peak(b) for b in bytes_}
+        best = max(bytes_, key=lambda b: peaks[b][1])
+        floor = max(report.noise_floor(b) for b in bytes_)
+        sample, value = peaks[best]
+        summary = pn.pane.Markdown(
+            f"**Highest SNR {value:.4g}** (byte {best}, sample {sample:,}) · "
+            f"noise alone gives ≈ {floor:.3g} with {report.trace_count:,} traces (dashed line) · "
+            f"samples {report.sample_start:,}–{report.sample_start + len(report.snr[best]):,}"
+        )
+        table = pd.DataFrame(
+            [
+                {
+                    "byte": b,
+                    "peak SNR": round(peaks[b][1], 4),
+                    "at sample": peaks[b][0],
+                    "× noise floor": round(peaks[b][1] / report.noise_floor(b), 1)
+                    if report.noise_floor(b) > 0
+                    else None,
+                    "classes": report.class_counts[b],
+                }
+                for b in bytes_
+            ]
+        )
+        self.highlight.options = {"All bytes": None, **{f"Byte {b}": b for b in bytes_}}
+        if self.highlight.value not in (None, *bytes_):
+            self.highlight.value = None
+        self._redraw()
+        self.results[:] = [
+            summary,
+            pn.pane.DataFrame(table, index=False, sizing_mode="stretch_width"),
+            self.highlight,
+            self.plot,
+        ]
+
+    def _redraw(self, event=None) -> None:
+        report = self.report
+        if report is None:
+            return
+        floor = max(report.noise_floor(b) for b in report.snr)
+        fig, _ = snr_figure(
+            report.snr, report.sample_start, highlight=self.highlight.value, noise_floor=floor
+        )
+        self.plot[:] = [pn.pane.Bokeh(fig, sizing_mode="stretch_width")]
 
 
 def _parse_byte_list(text: str) -> tuple[int, ...]:
@@ -1940,7 +2269,9 @@ class ScapyterApp(pn.viewable.Viewer):
         self.state = ProjectState()
         self.project = ProjectPanel(self.state)
         self.viewer = TraceViewer(self.state)
+        self.metadata = MetadataInspector(self.state)
         self.tvla = TvlaTab(self.state)
+        self.snr = SnrTab(self.state)
         self.cpa = CpaTab(self.state)
         self.chosen = ChosenTab(self.state)
         self.resync = ResyncTab(self.state, on_output=self.project.load)
@@ -1953,9 +2284,22 @@ class ScapyterApp(pn.viewable.Viewer):
             pn.pane.Markdown("## scapyter"),
             self.project,
             pn.Tabs(
-                ("Traces", self.viewer),
+                (
+                    "Traces",
+                    pn.Column(
+                        self.viewer,
+                        pn.Card(
+                            self.metadata,
+                            title="Metadata: what each field holds",
+                            collapsible=True,
+                            sizing_mode="stretch_width",
+                        ),
+                        sizing_mode="stretch_width",
+                    ),
+                ),
                 ("Resync", self.resync),
                 ("TVLA", self.tvla),
+                ("SNR", self.snr),
                 ("CPA", self.cpa),
                 ("Chosen input", self.chosen),
                 ("Key schedule", self.key_schedule),

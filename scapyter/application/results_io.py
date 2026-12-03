@@ -11,6 +11,7 @@ Layout::
 
     /                    attrs: format, version, analysis, config (JSON)
     TVLA:   /t_scores    attrs on root: trace_start/end, sample_start/end
+    SNR:    /snr/NN (samples,), attrs class_count; root attrs trace/sample_range
     CPA, chosen:
             /bytes/NN/corr_matrix      (guesses, samples)
             /bytes/NN/key_candidates   (guesses,)
@@ -30,12 +31,14 @@ import numpy as np
 from scapyter.application.analysis_runner import (
     ChosenReport,
     CpaReport,
+    SnrReport,
     TvlaReport,
 )
 from scapyter.application.config import (
     ChosenConfig,
     ChosenGroup,
     CpaConfig,
+    SnrConfig,
     TvlaConfig,
     config_from_json,
 )
@@ -45,7 +48,7 @@ from scapyter.domain.value_object import CpaByteResult, KeyByteGuesses, Range, R
 FORMAT = "scapyter-results"
 VERSION = 1
 
-Report = TvlaReport | CpaReport | ChosenReport
+Report = TvlaReport | CpaReport | ChosenReport | SnrReport
 
 
 def save_report(report: Report, path: str | Path, corr_dtype=np.float32) -> Path:
@@ -65,6 +68,8 @@ def save_report(report: Report, path: str | Path, corr_dtype=np.float32) -> Path
             hf.attrs["config"] = report.config.to_json()
             if isinstance(report, TvlaReport):
                 _write_tvla(hf, report)
+            elif isinstance(report, SnrReport):
+                _write_snr(hf, report)
             elif isinstance(report, (CpaReport, ChosenReport)):
                 _write_key_recovery(hf, report, corr_dtype)
             else:
@@ -90,6 +95,8 @@ def load_report(path: str | Path) -> Report:
         config = config_from_json(hf.attrs["config"])
         if isinstance(config, TvlaConfig):
             return _read_tvla(hf, config)
+        if isinstance(config, SnrConfig):
+            return _read_snr(hf, config)
         if isinstance(config, (CpaConfig, ChosenConfig)):
             return _read_key_recovery(hf, config)
     raise ValueError(f"Cannot load {config.ANALYSIS} results")
@@ -125,12 +132,46 @@ def _read_tvla(hf: h5py.File, config: TvlaConfig) -> TvlaReport:
 
 
 # ---------------------------------------------------------------------- #
+# SNR
+# ---------------------------------------------------------------------- #
+def _write_ranges(hf: h5py.File, ranges: RangeParameters) -> None:
+    hf.attrs["trace_range"] = ranges.trace_range.as_tuple
+    hf.attrs["sample_range"] = ranges.sample_range.as_tuple
+
+
+def _read_ranges(hf: h5py.File) -> RangeParameters:
+    return RangeParameters(
+        trace_range=Range(*map(int, hf.attrs["trace_range"])),
+        sample_range=Range(*map(int, hf.attrs["sample_range"])),
+    )
+
+
+def _write_snr(hf: h5py.File, report: SnrReport) -> None:
+    _write_ranges(hf, report.range_parameters)
+    group = hf.create_group("snr")
+    for byte, values in report.snr.items():
+        dataset = group.create_dataset(f"{byte:02d}", data=np.asarray(values))
+        dataset.attrs["byte_index"] = byte
+        dataset.attrs["class_count"] = report.class_counts[byte]
+
+
+def _read_snr(hf: h5py.File, config: SnrConfig) -> SnrReport:
+    snr, class_counts = {}, {}
+    for name in sorted(hf["snr"]):
+        dataset = hf["snr"][name]
+        byte = int(dataset.attrs["byte_index"])
+        snr[byte] = dataset[()]
+        class_counts[byte] = int(dataset.attrs["class_count"])
+    return SnrReport(
+        config=config, range_parameters=_read_ranges(hf), snr=snr, class_counts=class_counts
+    )
+
+
+# ---------------------------------------------------------------------- #
 # CPA and chosen-input attacks
 # ---------------------------------------------------------------------- #
 def _write_key_recovery(hf: h5py.File, report, corr_dtype) -> None:
-    ranges = report.range_parameters
-    hf.attrs["trace_range"] = ranges.trace_range.as_tuple
-    hf.attrs["sample_range"] = ranges.sample_range.as_tuple
+    _write_ranges(hf, report.range_parameters)
     if isinstance(report, ChosenReport):
         hf.attrs["groups"] = json.dumps([g.to_dict() for g in report.groups])
 
@@ -161,10 +202,7 @@ def _read_key_recovery(hf: h5py.File, config):
                 corr_matrix=byte["corr_matrix"][()],
             )
         )
-    range_parameters = RangeParameters(
-        trace_range=Range(*map(int, hf.attrs["trace_range"])),
-        sample_range=Range(*map(int, hf.attrs["sample_range"])),
-    )
+    range_parameters = _read_ranges(hf)
     if isinstance(config, ChosenConfig):
         groups = tuple(ChosenGroup.coerce(g) for g in json.loads(hf.attrs["groups"]))
         return ChosenReport(

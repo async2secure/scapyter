@@ -371,6 +371,48 @@ def tvla_figure(t_scores: np.ndarray, sample_start: int, threshold: float, heigh
     return fig, lines
 
 
+def snr_figure(
+    snr: dict[int, np.ndarray],
+    sample_start: int,
+    *,
+    highlight: int | None = None,
+    noise_floor: float | None = None,
+    height: int = 400,
+):
+    """SNR vs sample for every byte; ``highlight`` drawn on top in red."""
+    bytes_ = [b for b in snr if b != highlight] + ([highlight] if highlight in snr else [])
+    ys = np.asarray([snr[b] for b in bytes_], dtype=np.float64)
+    top = float(ys.max()) if ys.size else 1.0
+    if noise_floor is not None:
+        top = max(top, noise_floor)
+    fig = _base_figure(
+        "Signal-to-noise ratio",
+        sample_start,
+        sample_start + ys.shape[1],
+        (0.0, 1.05 * top if top > 0 else 1.0),
+        "SNR",
+        height,
+    )
+    highlighted = [b == highlight for b in bytes_]
+    lines = ZoomableLines(
+        fig,
+        ys,
+        sample_start,
+        colors=["#d62728" if h else "#1f77b4" for h in highlighted],
+        alphas=[1.0 if h else (0.35 if highlight is not None else 0.8) for h in highlighted],
+        widths=[1.5 if h else 1.0 for h in highlighted],
+        labels=[f"byte {b}" for b in bytes_],
+    )
+    fig.add_tools(
+        HoverTool(renderers=[lines.renderer], tooltips=[("", "@label")], line_policy="nearest")
+    )
+    if noise_floor is not None:
+        fig.add_layout(
+            Span(location=noise_floor, dimension="width", line_color="black", line_dash="dashed", line_alpha=0.6)
+        )
+    return fig, lines
+
+
 def correlation_figure(
     corr_matrix: np.ndarray,
     key_candidates: Sequence[int],

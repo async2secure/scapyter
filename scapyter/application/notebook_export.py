@@ -15,6 +15,7 @@ from scapyter.application.config import (
     ChosenConfig,
     CpaConfig,
     ResyncConfig,
+    SnrConfig,
     TvlaConfig,
 )
 from scapyter.application.key_guesses import KeyGuessSpec, describe
@@ -151,7 +152,7 @@ def cpa_notebook(config: CpaConfig) -> nbformat.NotebookNode:
                     f"from scapyter.domain.leakage_functions.leakage_functions import {config.leakage_function}",
                     "from scapyter.domain.leakage_model.leakage_model import LeakageModel",
                     f"from scapyter.domain.targets.targets import {config.target}",
-                    "from scapyter.domain.value_object import DataSource, KeyByteGuesses",
+                    "from scapyter.domain.value_object import KeyByteGuesses",
                     "from scapyter.ui.correlation_plotter import CorrelationPlotter",
                 ],
             )
@@ -181,7 +182,7 @@ def cpa_notebook(config: CpaConfig) -> nbformat.NotebookNode:
                     "",
                     "service = MultiCorrelationService(",
                     "    trace_batch_service=TraceBatchService(range_parameters, reader),",
-                    f"    data_source=DataSource({config.data_source!r}),",
+                    f"    data_source={config.data_source!r},  # metadata field with the known data",
                     ")",
                     f"results = service.run(correlation_functions, batch_size={config.batch_size})",
                 ]
@@ -461,6 +462,92 @@ def resync_notebook(config: ResyncConfig) -> nbformat.NotebookNode:
     return new_notebook(cells=cells, metadata=_kernel_metadata())
 
 
+def snr_notebook(config: SnrConfig) -> nbformat.NotebookNode:
+    first_byte = config.byte_locations[0]
+    cells = [
+        new_markdown_cell(
+            _config_markdown("Signal-to-noise ratio", config)
+            + "\n\nTraces are grouped by the intermediate value of each key byte "
+            "(with the correct key). SNR = variance of the group means / mean "
+            "variance within groups. With N traces and C groups, noise alone "
+            "gives an SNR of about (C - 1) / N."
+        ),
+        new_code_cell(
+            _setup_cell(
+                config,
+                [
+                    "import numpy as np",
+                    "",
+                    "from scapyter.domain.analysis.snr.accumulator import SnrAccumulator",
+                    f"from scapyter.domain.leakage_functions.leakage_functions import {config.leakage_function}",
+                    "from scapyter.domain.progress_range.progress_range import get_progress_batch",
+                    f"from scapyter.domain.targets.targets import {config.target}",
+                ],
+            )
+        ),
+        new_code_cell(
+            "\n".join(
+                [
+                    f"known_key = bytes.fromhex({config.known_key_bytes.hex()!r})",
+                    f"byte_locations = {list(config.byte_locations)!r}",
+                    f"target = {config.target}()",
+                    f"leakage_function = {config.leakage_function}()",
+                    "",
+                    "accumulators = {byte: SnrAccumulator() for byte in byte_locations}",
+                    "_, batches = get_progress_batch(",
+                    f"    batch_size={config.batch_size},",
+                    "    progress_steps=range_parameters.trace_range.count,",
+                    "    trace_range=range_parameters.trace_range,",
+                    ")",
+                    "for batch_range in batches:",
+                    "    # read once, update every byte",
+                    "    batch = reader.get_batch(batch_range, sample_range=range_parameters.sample_range)",
+                    f"    known_data = np.asarray(batch.metadata[{config.data_source!r}])",
+                    "    for byte, accumulator in accumulators.items():",
+                    "        values = target.calculate(",
+                    "            known_data=known_data, byte_location=byte, key_guess=known_key[byte]",
+                    "        )",
+                    "        labels = np.asarray(leakage_function.calculate(values)).astype(np.int64)",
+                    "        accumulator.update(batch.traces, labels)",
+                    "",
+                    "snr = {byte: accumulator.snr() for byte, accumulator in accumulators.items()}",
+                ]
+            )
+        ),
+        new_code_cell(
+            "\n".join(
+                [
+                    "sample_start = range_parameters.sample_range.start",
+                    "for byte, values in snr.items():",
+                    "    peak = int(np.argmax(values))",
+                    "    floor = accumulators[byte].noise_floor",
+                    '    print(f"byte {byte:2d}: peak SNR {values[peak]:.4f} at sample "',
+                    '          f"{sample_start + peak} (noise floor ~{floor:.4f})")',
+                ]
+            )
+        ),
+        _plot_cell(
+            "\n".join(
+                [
+                    "%matplotlib inline",
+                    "import matplotlib.pyplot as plt",
+                    "",
+                    "x = np.arange(sample_start, sample_start + len(next(iter(snr.values()))))",
+                    "plt.figure(figsize=(12, 4))",
+                    "for byte, values in snr.items():",
+                    "    plt.plot(x, values, lw=0.8, label=f'byte {byte}')",
+                    f"plt.axhline(accumulators[{first_byte}].noise_floor, color='k', ls='--', lw=0.8, label='noise floor')",
+                    "plt.xlabel('Sample')",
+                    "plt.ylabel('SNR')",
+                    "plt.legend(ncol=8, fontsize='small')",
+                    "plt.show()",
+                ]
+            )
+        ),
+    ]
+    return new_notebook(cells=cells, metadata=_kernel_metadata())
+
+
 def config_to_notebook(config: AnalysisConfig) -> nbformat.NotebookNode:
     if isinstance(config, TvlaConfig):
         return tvla_notebook(config)
@@ -470,6 +557,8 @@ def config_to_notebook(config: AnalysisConfig) -> nbformat.NotebookNode:
         return chosen_notebook(config)
     if isinstance(config, ResyncConfig):
         return resync_notebook(config)
+    if isinstance(config, SnrConfig):
+        return snr_notebook(config)
     raise TypeError(f"No notebook export for {type(config).__name__}")
 
 

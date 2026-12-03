@@ -212,6 +212,11 @@ class DataSource(Enum):
     CIPHERTEXT = "ciphertext"
 
 
+def field_name(source: "DataSource | str") -> str:
+    """The metadata field to read: a DataSource, or any field name."""
+    return source.value if isinstance(source, DataSource) else str(source)
+
+
 @dataclass(frozen=True)
 class CpaByteResult:
     byte_index: int

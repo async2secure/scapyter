@@ -50,7 +50,7 @@ def test_blank_optional_strings_become_none():
     [
         ({"target": "Nope"}, "target"),
         ({"leakage_function": "Nope"}, "leakage_function"),
-        ({"data_source": "key"}, "data_source"),
+        ({"data_source": "  "}, "data_source"),
         ({"byte_locations": ()}, "empty"),
         ({"byte_locations": (1, 1)}, "duplicates"),
         ({"byte_locations": (16,)}, "between 0 and 15"),

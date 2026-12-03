@@ -195,6 +195,9 @@ class ResyncedReader(ProjectFileReader):
     def metadata_names(self) -> list[str]:
         return self.source.metadata_names
 
+    def metadata_layout(self, name: str):
+        return self.source.metadata_layout(name)
+
     @property
     def is_raw(self) -> bool:
         return self.source.is_raw

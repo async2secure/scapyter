@@ -48,6 +48,7 @@ LEAKAGE_FUNCTIONS: dict[str, type[LeakageFunction]] = {
     "Value": Value,
 }
 
+# the usual known-data fields; any other metadata field can be used too
 DATA_SOURCES = tuple(source.value for source in DataSource)
 
 
@@ -78,6 +79,30 @@ def _check_key_guesses(spec: str, known_key: str | None) -> None:
     parsed = KeyGuessSpec.parse(spec)  # raises on bad syntax
     if parsed.needs_known_key and known_key is None:
         raise ValueError(f"key_guesses {spec!r} needs a known key")
+
+
+def _check_model_fields(config) -> None:
+    """Validate data_source/target/leakage_function/byte_locations."""
+    object.__setattr__(
+        config, "byte_locations", tuple(int(b) for b in config.byte_locations)
+    )
+    # any metadata field; whether it fits is checked against the file at run time
+    if not isinstance(config.data_source, str) or not config.data_source.strip():
+        raise ValueError("data_source must name a metadata field, e.g. 'plaintext'")
+    if config.target not in TARGETS:
+        raise ValueError(f"target must be one of {sorted(TARGETS)}, got {config.target!r}")
+    if config.leakage_function not in LEAKAGE_FUNCTIONS:
+        raise ValueError(
+            f"leakage_function must be one of {sorted(LEAKAGE_FUNCTIONS)}, "
+            f"got {config.leakage_function!r}"
+        )
+    byte_locations = config.byte_locations
+    if not byte_locations:
+        raise ValueError("byte_locations must not be empty")
+    if len(set(byte_locations)) != len(byte_locations):
+        raise ValueError("byte_locations must not contain duplicates")
+    if any(not 0 <= b < 16 for b in byte_locations):
+        raise ValueError("byte_locations must be between 0 and 15")
 
 
 @dataclass(frozen=True)
@@ -209,29 +234,7 @@ class CpaConfig(AnalysisConfig):
 
     def __post_init__(self):
         super().__post_init__()
-        object.__setattr__(
-            self, "byte_locations", tuple(int(b) for b in self.byte_locations)
-        )
-
-        if self.data_source not in DATA_SOURCES:
-            raise ValueError(
-                f"data_source must be one of {DATA_SOURCES}, got {self.data_source!r}"
-            )
-        if self.target not in TARGETS:
-            raise ValueError(
-                f"target must be one of {sorted(TARGETS)}, got {self.target!r}"
-            )
-        if self.leakage_function not in LEAKAGE_FUNCTIONS:
-            raise ValueError(
-                f"leakage_function must be one of {sorted(LEAKAGE_FUNCTIONS)}, "
-                f"got {self.leakage_function!r}"
-            )
-        if not self.byte_locations:
-            raise ValueError("byte_locations must not be empty")
-        if len(set(self.byte_locations)) != len(self.byte_locations):
-            raise ValueError("byte_locations must not contain duplicates")
-        if any(not 0 <= b < 16 for b in self.byte_locations):
-            raise ValueError("byte_locations must be between 0 and 15")
+        _check_model_fields(self)
 
         if self.known_key is not None:
             if self.known_key.strip() == "":
@@ -379,6 +382,40 @@ class ChosenConfig(AnalysisConfig):
         return data
 
 
+@dataclass(frozen=True)
+class SnrConfig(AnalysisConfig):
+    """Signal-to-noise ratio of each key byte's intermediate value.
+
+    Traces are grouped by ``leakage_function(target(data, key byte))`` with
+    the correct key, so ``known_key`` is required. "Value" groups by the
+    full byte (256 classes); "HammingWeight" by its weight (9 classes).
+    """
+
+    ANALYSIS: ClassVar[str] = "snr"
+
+    data_source: str = DataSource.PLAINTEXT.value
+    target: str = "SboxOutput"
+    leakage_function: str = "Value"
+    byte_locations: tuple[int, ...] = field(default_factory=lambda: tuple(range(16)))
+    known_key: str | None = None
+
+    def __post_init__(self):
+        super().__post_init__()
+        _check_model_fields(self)
+        if self.known_key is not None and self.known_key.strip() == "":
+            object.__setattr__(self, "known_key", None)
+        if self.known_key is None:
+            raise ValueError(
+                "SNR needs the known key (traces are grouped by the correct key's values)"
+            )
+        if len(self.known_key_bytes) != 16:
+            raise ValueError("known_key must be 16 bytes (32 hex characters)")
+
+    @property
+    def known_key_bytes(self) -> bytes:
+        return _parse_hex(self.known_key, "known_key")
+
+
 RESYNC_PAD_MODES = ("edge", "zero")
 # alignment: a small file of shifts, applied when traces are read
 # copy: a new trace file with the aligned traces
@@ -483,6 +520,7 @@ CONFIG_TYPES: dict[str, type[AnalysisConfig]] = {
     CpaConfig.ANALYSIS: CpaConfig,
     ChosenConfig.ANALYSIS: ChosenConfig,
     ResyncConfig.ANALYSIS: ResyncConfig,
+    SnrConfig.ANALYSIS: SnrConfig,
 }
 
 

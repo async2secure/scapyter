@@ -28,13 +28,16 @@ from scapyter.application.config import (
     ChosenGroup,
     CpaConfig,
     ResyncConfig,
+    SnrConfig,
     TvlaConfig,
 )
 from scapyter.application.key_guesses import KeyGuessSpec
+from scapyter.application.metadata_inspection import check_known_data
 from scapyter.application.memory import (
     MemoryEstimate,
     estimate_cpa,
     estimate_resync,
+    estimate_snr,
     estimate_tvla,
 )
 from scapyter.application.trace.trace_batch_service import TraceBatchService
@@ -47,6 +50,7 @@ from scapyter.domain.analysis.correlation.key_ranking import (
 from scapyter.domain.analysis.correlation.value_objects.correlation_functions import (
     CorrelationFunction,
 )
+from scapyter.domain.analysis.snr.accumulator import SnrAccumulator
 from scapyter.domain.analysis.chosen.group_detection import attackable_bytes, detect_blocks
 from scapyter.domain.analysis.tvla.service import TvlaService
 from scapyter.domain.leakage_model.leakage_model import LeakageModel
@@ -59,7 +63,6 @@ from scapyter.domain.tvla.value_objects import TvlaResult
 from scapyter.domain.value_object import (
     Batch,
     CpaByteResult,
-    DataSource,
     KeyByteGuesses,
     Range,
     RangeParameters,
@@ -120,6 +123,81 @@ def run_tvla(
         )
 
     return TvlaReport(config=config, result=result)
+
+
+# ---------------------------------------------------------------------- #
+# SNR
+# ---------------------------------------------------------------------- #
+# label values each leakage function can produce (for memory estimates)
+SNR_CLASSES = {"Value": 256, "HammingWeight": 9}
+
+
+@dataclass(frozen=True)
+class SnrReport:
+    config: SnrConfig
+    range_parameters: RangeParameters
+    snr: dict[int, np.ndarray]  # byte -> SNR per sample of sample_range
+    class_counts: dict[int, int]  # byte -> label values seen
+
+    @property
+    def sample_start(self) -> int:
+        return self.range_parameters.sample_range.start
+
+    @property
+    def trace_count(self) -> int:
+        return self.range_parameters.trace_range.count
+
+    def peak(self, byte_index: int) -> tuple[int, float]:
+        """(absolute sample, SNR) of the highest SNR for a byte."""
+        values = self.snr[byte_index]
+        i = int(np.argmax(values))
+        return self.sample_start + i, float(values[i])
+
+    def noise_floor(self, byte_index: int) -> float:
+        """SNR that noise alone gives with this many traces and classes."""
+        return (self.class_counts[byte_index] - 1) / self.trace_count
+
+
+def snr_labels(config: SnrConfig, known_data: np.ndarray, byte_location: int) -> np.ndarray:
+    """The class of every trace for one key byte, with the known key."""
+    target = TARGETS[config.target]()
+    leakage = LEAKAGE_FUNCTIONS[config.leakage_function]()
+    key_byte = config.known_key_bytes[byte_location]
+    values = target.calculate(
+        known_data=known_data, byte_location=byte_location, key_guess=key_byte
+    )
+    return np.asarray(leakage.calculate(values)).astype(np.int64)
+
+
+def run_snr(
+    config: SnrConfig,
+    on_progress: ProgressCallback | None = None,
+) -> SnrReport:
+    """SNR of every byte in one pass: each batch is read once for all bytes."""
+    with open_project_file(config.file_path) as reader:
+        range_parameters = config.resolve_ranges(reader.trace_count, reader.sample_count)
+        check_known_data(
+            reader, config.data_source, config.target, config.byte_locations,
+            range_parameters.trace_range,
+        )
+        _, batches = get_progress_batch(
+            batch_size=config.batch_size,
+            progress_steps=range_parameters.trace_range.count,
+            trace_range=range_parameters.trace_range,
+        )
+        accumulators = {b: SnrAccumulator() for b in config.byte_locations}
+        for batch_range in track(batches, desc="SNR", on_progress=on_progress):
+            batch = reader.get_batch(batch_range, sample_range=range_parameters.sample_range)
+            known = np.asarray(batch.metadata[config.data_source])
+            for byte, accumulator in accumulators.items():
+                accumulator.update(batch.traces, snr_labels(config, known, byte))
+
+    return SnrReport(
+        config=config,
+        range_parameters=range_parameters,
+        snr={b: acc.snr() for b, acc in accumulators.items()},
+        class_counts={b: acc.class_count for b, acc in accumulators.items()},
+    )
 
 
 # ---------------------------------------------------------------------- #
@@ -204,10 +282,14 @@ def run_cpa(
 ) -> CpaReport:
     with open_project_file(config.file_path) as reader:
         range_parameters = config.resolve_ranges(reader.trace_count, reader.sample_count)
+        check_known_data(
+            reader, config.data_source, config.target, config.byte_locations,
+            range_parameters.trace_range,
+        )
 
         service = MultiCorrelationService(
             trace_batch_service=TraceBatchService(range_parameters, reader),
-            data_source=DataSource(config.data_source),
+            data_source=config.data_source,  # any metadata field
         )
         results = service.run(
             build_correlation_functions(config),
@@ -560,6 +642,9 @@ def estimate_memory(config: AnalysisConfig, trace_count: int, sample_count: int)
     samples = config.resolve_ranges(trace_count, sample_count).sample_count
     if isinstance(config, TvlaConfig):
         return estimate_tvla(samples, config.batch_size)
+    if isinstance(config, SnrConfig):
+        classes = SNR_CLASSES.get(config.leakage_function, 256)
+        return estimate_snr(len(config.byte_locations), classes, samples, config.batch_size)
     guesses = KeyGuessSpec.parse(config.key_guesses).count
     if isinstance(config, CpaConfig):
         return estimate_cpa(len(config.byte_locations), guesses, samples, config.batch_size)

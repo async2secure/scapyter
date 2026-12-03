@@ -47,6 +47,16 @@ def estimate_cpa(
     return MemoryEstimate(3 * correlation + 3 * 8 * sample_count, _batch_bytes(batch_size, sample_count))
 
 
+def estimate_snr(
+    byte_count: int, class_count: int, sample_count: int, batch_size: int
+) -> MemoryEstimate:
+    # per byte: a sum and a sum of squares per class, then means/variances
+    accumulators = 2 * byte_count * class_count * sample_count * 8
+    return MemoryEstimate(
+        2 * accumulators + 3 * 8 * sample_count, _batch_bytes(batch_size, sample_count)
+    )
+
+
 def format_bytes(count: float) -> str:
     for unit in ("B", "KB", "MB", "GB", "TB"):
         if count < 1024 or unit == "TB":
