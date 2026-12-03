@@ -10,7 +10,13 @@ Cells that only plot are tagged ``plot`` so tests can execute the rest.
 import nbformat
 from nbformat.v4 import new_code_cell, new_markdown_cell, new_notebook
 
-from scapyter.application.config import AnalysisConfig, ChosenConfig, CpaConfig, TvlaConfig
+from scapyter.application.config import (
+    AnalysisConfig,
+    ChosenConfig,
+    CpaConfig,
+    ResyncConfig,
+    TvlaConfig,
+)
 from scapyter.application.key_guesses import KeyGuessSpec, describe
 from scapyter.domain.value_object import Range
 
@@ -28,9 +34,10 @@ def _setup_cell(config: AnalysisConfig, imports: list[str]) -> str:
         [
             *imports,
             "from scapyter.domain.value_object import Range, RangeParameters",
-            "from scapyter.infrastructure.h5.readers.h5_project_file_reader import H5ProjectFileReader",
+            "# opens a trace file, or a resync alignment file as aligned traces",
+            "from scapyter.infrastructure.h5.resync_alignment import open_project_file",
             "",
-            f"reader = H5ProjectFileReader({config.file_path!r})",
+            f"reader = open_project_file({config.file_path!r})",
             'print(f"{reader.trace_count} traces x {reader.sample_count} samples, "',
             '      f"metadata: {reader.metadata_names}")',
             "",
@@ -343,6 +350,117 @@ def chosen_notebook(config: ChosenConfig) -> nbformat.NotebookNode:
     return new_notebook(cells=cells, metadata=_kernel_metadata())
 
 
+def resync_notebook(config: ResyncConfig) -> nbformat.NotebookNode:
+    window = config.reference_window
+    copy = config.output_mode == "copy"
+    write_lines = [
+        "alignment = ResyncAlignment(",
+        "    source_trace=np.flatnonzero(keep) + trace_range.start,",
+        "    shift=shifts[keep],",
+        "    score=scores[keep],",
+        f"    pad_mode={config.pad_mode!r},",
+        "    source_trace_count=reader.trace_count,",
+        "    source_sample_count=reader.sample_count,",
+        "    fingerprint=fingerprint(trace_file),",
+        ")",
+    ]
+    if copy:
+        write_lines += [
+            "",
+            "# write the aligned traces to a new trace file (raw files stay raw)",
+            "aligned = ResyncedReader(alignment, H5ProjectFileReader(trace_file, as_volts=False))",
+            f"export_aligned(aligned, output_path, batch_size={config.batch_size})",
+            'print(f"wrote {alignment.trace_count} aligned traces to {output_path}")',
+        ]
+    else:
+        write_lines += [
+            "",
+            "# a small file of shifts; open it like a trace file to get aligned traces",
+            "alignment.save(output_path, trace_file)",
+            "aligned = open_project_file(output_path)",
+            'print(f"{aligned.trace_count} aligned traces via {output_path}")',
+        ]
+
+    cells = [
+        new_markdown_cell(_config_markdown("Resync traces (normalized cross-correlation)", config)),
+        new_code_cell(
+            "\n".join(
+                [
+                    "import numpy as np",
+                    "",
+                    *(["from scapyter.application.analysis_runner import export_aligned"] if copy else []),
+                    "from scapyter.domain.signal_processing.resync.normalized_cross_correlation import NCCResyncProcessor",
+                    "from scapyter.domain.value_object import Range",
+                    "from scapyter.infrastructure.h5.readers.h5_project_file_reader import H5ProjectFileReader",
+                    "from scapyter.infrastructure.h5.resync_alignment import (",
+                    "    ResyncAlignment,",
+                    "    ResyncedReader,",
+                    "    fingerprint,",
+                    "    open_project_file,",
+                    ")",
+                    "",
+                    f"trace_file = {config.file_path!r}",
+                    "reader = H5ProjectFileReader(trace_file)",
+                    'print(f"{reader.trace_count} traces x {reader.sample_count} samples")',
+                    "",
+                    f"trace_range = {_range_expr(config.trace_range, 'reader.trace_count')}",
+                    f"reference_window = Range({window.start}, {window.end})  # feature to align on",
+                    f"max_shift = {config.max_shift}  # samples either side",
+                    f"min_score = {config.min_score!r}  # drop traces matching worse than this (None keeps all)",
+                    f"output_path = {config.resolved_output_path!r}",
+                ]
+            )
+        ),
+        new_code_cell(
+            "\n".join(
+                [
+                    "search_range = Range(",
+                    "    max(0, reference_window.start - max_shift),",
+                    "    min(reader.sample_count, reference_window.end + max_shift),",
+                    ")",
+                    "processor = NCCResyncProcessor(",
+                    f"    reference_trace=reader.get_single_batch({config.reference_trace}, sample_range=reference_window).traces[0],",
+                    "    reference_range=reference_window,",
+                    "    search_range=search_range,",
+                    f"    pad_mode={config.pad_mode!r},",
+                    "    reference_is_window=True,  # only the window was read",
+                    ")",
+                    "",
+                    "# only the search range of each trace is needed to find its shift",
+                    "shifts, scores = [], []",
+                    f"for start in range(trace_range.start, trace_range.end, {config.batch_size}):",
+                    f"    stop = min(start + {config.batch_size}, trace_range.end)",
+                    "    window = reader.get_batch(Range(start, stop), sample_range=search_range).traces",
+                    "    batch_shifts, batch_scores = processor.align_window(window)",
+                    "    shifts.append(batch_shifts)",
+                    "    scores.append(batch_scores)",
+                    "shifts, scores = np.concatenate(shifts), np.concatenate(scores)",
+                    "keep = np.ones(len(shifts), bool) if min_score is None else scores >= min_score",
+                    'print(f"shift {shifts.min():+d} .. {shifts.max():+d}, correlation {scores.min():.2f} .. {scores.max():.2f}")',
+                    'print(f"keeping {keep.sum()} of {len(keep)} traces")',
+                ]
+            )
+        ),
+        new_code_cell("\n".join(write_lines)),
+        _plot_cell(
+            "\n".join(
+                [
+                    "%matplotlib inline",
+                    "import matplotlib.pyplot as plt",
+                    "",
+                    "fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 3))",
+                    "ax1.hist(shifts, bins=50)",
+                    'ax1.set(title="Shift per trace", xlabel="samples")',
+                    "ax2.hist(scores, bins=50)",
+                    'ax2.set(title="Best-match correlation", xlabel="correlation")',
+                    "plt.show()",
+                ]
+            )
+        ),
+    ]
+    return new_notebook(cells=cells, metadata=_kernel_metadata())
+
+
 def config_to_notebook(config: AnalysisConfig) -> nbformat.NotebookNode:
     if isinstance(config, TvlaConfig):
         return tvla_notebook(config)
@@ -350,6 +468,8 @@ def config_to_notebook(config: AnalysisConfig) -> nbformat.NotebookNode:
         return cpa_notebook(config)
     if isinstance(config, ChosenConfig):
         return chosen_notebook(config)
+    if isinstance(config, ResyncConfig):
+        return resync_notebook(config)
     raise TypeError(f"No notebook export for {type(config).__name__}")
 
 

@@ -33,6 +33,11 @@ def estimate_tvla(sample_count: int, batch_size: int) -> MemoryEstimate:
     return MemoryEstimate(6 * 8 * sample_count, _batch_bytes(batch_size, sample_count))
 
 
+def estimate_resync(trace_count: int, sample_count: int, batch_size: int) -> MemoryEstimate:
+    # shift + score + keep flag per trace; a batch is read, aligned and shifted
+    return MemoryEstimate(17 * trace_count, _batch_bytes(batch_size, sample_count))
+
+
 def estimate_cpa(
     byte_count: int, guess_count: int, sample_count: int, batch_size: int, functions_per_byte: int = 1
 ) -> MemoryEstimate:

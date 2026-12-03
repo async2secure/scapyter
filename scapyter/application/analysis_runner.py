@@ -5,8 +5,11 @@ out the same steps as plain code, and the tests check both give identical
 results.
 """
 
+import os
 from dataclasses import dataclass
+from pathlib import Path
 
+import h5py
 import numpy as np
 
 from scapyter.application.analysis.correlation.chosen_analysis.chosen_analysis_service import (
@@ -24,12 +27,14 @@ from scapyter.application.config import (
     ChosenConfig,
     ChosenGroup,
     CpaConfig,
+    ResyncConfig,
     TvlaConfig,
 )
 from scapyter.application.key_guesses import KeyGuessSpec
 from scapyter.application.memory import (
     MemoryEstimate,
     estimate_cpa,
+    estimate_resync,
     estimate_tvla,
 )
 from scapyter.application.trace.trace_batch_service import TraceBatchService
@@ -45,9 +50,14 @@ from scapyter.domain.analysis.correlation.value_objects.correlation_functions im
 from scapyter.domain.analysis.chosen.group_detection import attackable_bytes, detect_blocks
 from scapyter.domain.analysis.tvla.service import TvlaService
 from scapyter.domain.leakage_model.leakage_model import LeakageModel
-from scapyter.domain.progress import ProgressCallback
+from scapyter.domain.progress import ProgressCallback, track
+from scapyter.domain.progress_range.progress_range import get_progress_batch
+from scapyter.domain.signal_processing.resync.normalized_cross_correlation import (
+    NCCResyncProcessor,
+)
 from scapyter.domain.tvla.value_objects import TvlaResult
 from scapyter.domain.value_object import (
+    Batch,
     CpaByteResult,
     DataSource,
     KeyByteGuesses,
@@ -57,6 +67,14 @@ from scapyter.domain.value_object import (
 from scapyter.infrastructure.h5.readers.h5_project_file_reader import (
     H5ProjectFileReader,
 )
+from scapyter.infrastructure.h5.resync_alignment import (
+    ResyncAlignment,
+    ResyncedReader,
+    fingerprint,
+    is_resync_file,
+    open_project_file,
+)
+from scapyter.infrastructure.h5.writers.h5_project_file_writer import H5ProjectFileWriter
 
 
 # ---------------------------------------------------------------------- #
@@ -86,7 +104,7 @@ def run_tvla(
     config: TvlaConfig,
     on_progress: ProgressCallback | None = None,
 ) -> TvlaReport:
-    with H5ProjectFileReader(config.file_path) as reader:
+    with open_project_file(config.file_path) as reader:
         range_parameters = config.resolve_ranges(reader.trace_count, reader.sample_count)
 
         fixed_value = config.fixed_value_bytes
@@ -184,7 +202,7 @@ def run_cpa(
     config: CpaConfig,
     on_progress: ProgressCallback | None = None,
 ) -> CpaReport:
-    with H5ProjectFileReader(config.file_path) as reader:
+    with open_project_file(config.file_path) as reader:
         range_parameters = config.resolve_ranges(reader.trace_count, reader.sample_count)
 
         service = MultiCorrelationService(
@@ -267,7 +285,7 @@ def run_chosen(
     on_progress: ProgressCallback | None = None,
 ) -> ChosenReport:
     mode = config.mode_info
-    with H5ProjectFileReader(config.file_path) as reader:
+    with open_project_file(config.file_path) as reader:
         range_parameters = config.resolve_ranges(reader.trace_count, reader.sample_count)
         config.check_groups_fit(reader.trace_count)
 
@@ -307,6 +325,226 @@ def run_chosen(
 
 
 # ---------------------------------------------------------------------- #
+# Resync (cross-correlation alignment)
+# ---------------------------------------------------------------------- #
+RESYNC_GROUP = "resync"  # per-trace shifts/scores stored in an aligned copy
+
+
+@dataclass(frozen=True)
+class ResyncReport:
+    config: ResyncConfig
+    trace_range: Range
+    shifts: np.ndarray  # per processed trace, samples moved left
+    scores: np.ndarray  # per processed trace, NCC of the best match
+    kept: np.ndarray  # bool per processed trace
+    output_path: str
+
+    @property
+    def kept_count(self) -> int:
+        return int(self.kept.sum())
+
+    @property
+    def dropped_count(self) -> int:
+        return len(self.kept) - self.kept_count
+
+    @property
+    def at_search_limit(self) -> int:
+        """Traces whose match is at the edge of the search range; these may
+        have moved further than ``max_shift`` (widen it if there are many)."""
+        return int(np.sum(np.abs(self.shifts) >= self.config.max_shift)) if self.config.max_shift else 0
+
+
+def _check_resync_input(config: ResyncConfig) -> None:
+    if is_resync_file(config.file_path):
+        raise ValueError(
+            "This is already an aligned view (an alignment file). Open the original "
+            "trace file to resync again, or use 'Write aligned copy' to export it."
+        )
+
+
+def resync_processor(config: ResyncConfig, reader) -> NCCResyncProcessor:
+    """The NCC processor for ``config``; reads only the reference window."""
+    config.check_fits(reader.trace_count, reader.sample_count)
+    window = config.reference_window
+    reference = reader.get_single_batch(config.reference_trace, sample_range=window).traces[0]
+    return NCCResyncProcessor(
+        reference_trace=reference,
+        reference_range=window,
+        search_range=config.search_range(reader.sample_count),
+        pad_mode=config.pad_mode,
+        reference_is_window=True,
+    )
+
+
+def compute_alignment(
+    config: ResyncConfig,
+    on_progress: ProgressCallback | None = None,
+) -> tuple[ResyncAlignment, ResyncReport]:
+    """Find every trace's shift. Only the search range of each trace is read."""
+    _check_resync_input(config)
+    source = config.file_path
+    with H5ProjectFileReader(source) as reader:
+        range_parameters = config.resolve_ranges(reader.trace_count, reader.sample_count)
+        trace_range = range_parameters.trace_range
+        processor = resync_processor(config, reader)
+        search = processor.search_range
+        _, batches = get_progress_batch(
+            batch_size=config.batch_size,
+            progress_steps=trace_range.count,
+            trace_range=trace_range,
+        )
+        shifts, scores = [], []
+        for batch_range in track(batches, desc="Resync", on_progress=on_progress):
+            window = reader.get_batch(batch_range, sample_range=search).traces
+            batch_shifts, batch_scores = processor.align_window(window)
+            shifts.append(batch_shifts)
+            scores.append(batch_scores)
+        trace_count, sample_count = reader.trace_count, reader.sample_count
+
+    shifts, scores = np.concatenate(shifts), np.concatenate(scores)
+    kept = np.ones(len(shifts), bool) if config.min_score is None else scores >= config.min_score
+    if not kept.any():
+        raise ValueError(
+            f"No trace matched the reference with correlation >= {config.min_score}; "
+            "lower the minimum or pick another window."
+        )
+    alignment = ResyncAlignment(
+        source_trace=np.flatnonzero(kept) + trace_range.start,
+        shift=shifts[kept],
+        score=scores[kept],
+        pad_mode=config.pad_mode,
+        source_trace_count=trace_count,
+        source_sample_count=sample_count,
+        fingerprint=fingerprint(source),
+        config_json=config.to_json(),
+    )
+    report = ResyncReport(
+        config=config,
+        trace_range=trace_range,
+        shifts=shifts,
+        scores=scores,
+        kept=kept,
+        output_path=config.resolved_output_path,
+    )
+    return alignment, report
+
+
+def export_aligned(
+    reader,
+    output_path: str | Path,
+    batch_size: int = 200,
+    on_progress: ProgressCallback | None = None,
+) -> Path:
+    """Write the traces of ``reader`` (e.g. a ``ResyncedReader``) to a new
+    trace file. Open the reader with ``as_volts=False`` to keep raw files raw.
+    If the reader is an aligned view, its shifts and scores are stored too."""
+    output = Path(output_path).expanduser()
+    for being_read in (getattr(reader, "source_path", None), getattr(reader, "file_path", None)):
+        if being_read and output.resolve() == Path(being_read).resolve():
+            raise ValueError("The output must be a new file, not a file being read")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    partial = output.with_name(output.name + ".part")
+    partial.unlink(missing_ok=True)
+    try:
+        writer = H5ProjectFileWriter(
+            file_path=str(partial),
+            total_traces=reader.trace_count,
+            scaling=reader.scaling if not reader.as_volts else None,
+            horiz_interval=reader.horiz_interval,
+        )
+        _, batches = get_progress_batch(
+            batch_size=batch_size,
+            progress_steps=reader.trace_count,
+            trace_range=Range(0, reader.trace_count),
+        )
+        for batch_range in track(batches, desc="Writing", on_progress=on_progress):
+            writer.save_batch(reader.get_batch(batch_range))
+        alignment = getattr(reader, "alignment", None)
+        if alignment is not None:
+            with h5py.File(partial, "a") as hf:
+                group = hf.create_group(RESYNC_GROUP)
+                group.attrs["config"] = alignment.config_json
+                group.create_dataset("source_trace", data=alignment.source_trace)
+                group.create_dataset("shift", data=alignment.shift)
+                group.create_dataset("score", data=alignment.score)
+        os.replace(partial, output)
+    finally:
+        partial.unlink(missing_ok=True)
+    return output
+
+
+def run_resync(
+    config: ResyncConfig,
+    on_progress: ProgressCallback | None = None,
+) -> ResyncReport:
+    """Align the traces and write an alignment file, or an aligned copy."""
+    if config.output_mode == "copy":
+        # find the shifts (first 30% of the progress), then write the copy
+        def align_progress(done, total):
+            if on_progress is not None:
+                on_progress(3 * done, 10 * total)
+
+        def write_progress(done, total):
+            if on_progress is not None:
+                on_progress(3 * total + 7 * done, 10 * total)
+
+        alignment, report = compute_alignment(config, align_progress if on_progress else None)
+        # raw files stay raw: shifting doesn't change values
+        source = H5ProjectFileReader(config.file_path, as_volts=False)
+        with ResyncedReader(alignment, source, config.file_path) as reader:
+            export_aligned(
+                reader,
+                config.resolved_output_path,
+                config.batch_size,
+                write_progress if on_progress else None,
+            )
+    else:
+        alignment, report = compute_alignment(config, on_progress)
+        alignment.save(config.resolved_output_path, config.file_path)
+    return report
+
+
+@dataclass(frozen=True)
+class ResyncPreview:
+    indices: list[int]
+    sample_start: int  # of the arrays below
+    before: np.ndarray  # (traces, samples) around the search range, as read
+    after: np.ndarray  # the same samples after shifting
+    shifts: np.ndarray
+    scores: np.ndarray
+
+
+def preview_resync(config: ResyncConfig, first: int, count: int) -> ResyncPreview:
+    """Align ``count`` traces from ``first`` in memory (nothing is written).
+
+    Only the search range (plus room for the largest shift) is read, so this
+    is quick even for very long records.
+    """
+    _check_resync_input(config)
+    with H5ProjectFileReader(config.file_path) as reader:
+        processor = resync_processor(config, reader)
+        last = min(first + count, reader.trace_count)
+        if first >= last:
+            raise ValueError(f"First trace must be below {reader.trace_count}.")
+        search = processor.search_range
+        margin = config.max_shift
+        read = Range(max(0, search.start - margin), min(reader.sample_count, search.end + margin))
+        traces = reader.get_batch(Range(first, last), sample_range=read).traces
+
+    show = Range(search.start - read.start, search.end - read.start)
+    shifts, scores = processor.align_window(traces[:, show.start : show.end])
+    after = processor.shift_traces(traces, shifts)
+    return ResyncPreview(
+        indices=list(range(first, last)),
+        sample_start=search.start,
+        before=traces[:, show.start : show.end],
+        after=after[:, show.start : show.end],
+        shifts=shifts,
+        scores=scores,
+    )
+
+
+# ---------------------------------------------------------------------- #
 # Memory planning
 # ---------------------------------------------------------------------- #
 def estimate_memory(config: AnalysisConfig, trace_count: int, sample_count: int) -> MemoryEstimate:
@@ -316,6 +554,9 @@ def estimate_memory(config: AnalysisConfig, trace_count: int, sample_count: int)
     ``scapyter.application.memory``); the accumulators are not, so this is
     what decides whether a run fits.
     """
+    if isinstance(config, ResyncConfig):
+        traces = config.resolve_ranges(trace_count, sample_count).trace_range.count
+        return estimate_resync(traces, sample_count, config.batch_size)
     samples = config.resolve_ranges(trace_count, sample_count).sample_count
     if isinstance(config, TvlaConfig):
         return estimate_tvla(samples, config.batch_size)

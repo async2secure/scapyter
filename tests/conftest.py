@@ -57,6 +57,36 @@ def tvla_file(tmp_path_factory):
     return _write(path, traces, {"plaintext": plaintext})
 
 
+JITTER_WINDOW = (40, 70)  # trigger pattern position in a trace with shift 0
+JITTER_LEAK = 120  # byte b leaks at JITTER_LEAK + b (+ the trace's shift)
+
+
+def make_jittered_traces(n=400, samples=200, max_jitter=15, seed=5):
+    """AES S-box leakage behind a random trigger pattern, every trace shifted
+    by a random number of samples (``shifts[i]``; trace 0 is not shifted)."""
+    rng = np.random.default_rng(seed)
+    plaintext = rng.integers(0, 256, size=(n, 16), dtype=np.uint8)
+    key = np.frombuffer(KEY, dtype=np.uint8)
+    leak = HW[SBOX[plaintext ^ key]].astype(np.float32)
+    pattern = rng.normal(0, 3.0, JITTER_WINDOW[1] - JITTER_WINDOW[0]).astype(np.float32)
+
+    shifts = rng.integers(-max_jitter, max_jitter + 1, n)
+    shifts[0] = 0
+    traces = rng.normal(0, 0.5, size=(n, samples)).astype(np.float32)
+    for i, shift in enumerate(shifts):
+        traces[i, JITTER_WINDOW[0] + shift : JITTER_WINDOW[1] + shift] += pattern
+        traces[i, JITTER_LEAK + shift : JITTER_LEAK + shift + 16] += leak[i]
+    metadata = {"plaintext": plaintext, "key": np.tile(key, (n, 1))}
+    return traces, metadata, shifts
+
+
+@pytest.fixture(scope="session")
+def jitter_file(tmp_path_factory):
+    traces, metadata, shifts = make_jittered_traces()
+    path = tmp_path_factory.mktemp("jitter") / "jitter.h5"
+    return _write(path, traces, metadata), shifts
+
+
 @pytest.fixture(autouse=True)
 def _isolated_config_dir(tmp_path, monkeypatch):
     """Keep the GUI's recent-files list out of the real home directory."""

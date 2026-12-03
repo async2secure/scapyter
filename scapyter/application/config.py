@@ -379,10 +379,110 @@ class ChosenConfig(AnalysisConfig):
         return data
 
 
+RESYNC_PAD_MODES = ("edge", "zero")
+# alignment: a small file of shifts, applied when traces are read
+# copy: a new trace file with the aligned traces
+RESYNC_OUTPUT_MODES = ("alignment", "copy")
+
+
+@dataclass(frozen=True)
+class ResyncConfig(AnalysisConfig):
+    """Align traces by normalized cross-correlation and write a new file.
+
+    The window ``reference_window`` of trace ``reference_trace`` is searched
+    for within ``max_shift`` samples either side in every trace of
+    ``trace_range``; each trace is shifted so the best match lines up with
+    the reference. Every sample of the trace is kept, so ``sample_range``
+    must stay None.
+
+    min_score: drop traces whose best match has a correlation below this
+        (-1..1); None keeps every trace.
+    output_mode: "alignment" writes a small file of per-trace shifts that is
+        opened like a trace file (the traces are shifted as they are read);
+        "copy" writes the aligned traces to a new trace file.
+    output_path: file to write; empty means ``<input>.resync.h5``
+        (alignment) or ``<input>_resync.h5`` (copy) next to the input.
+    """
+
+    ANALYSIS: ClassVar[str] = "resync"
+
+    reference_trace: int = 0
+    reference_window: Range | None = None
+    max_shift: int = 50
+    min_score: float | None = None
+    pad_mode: str = "edge"
+    output_mode: str = "alignment"
+    output_path: str = ""
+
+    def __post_init__(self):
+        super().__post_init__()
+        object.__setattr__(self, "reference_window", _range_from_json(self.reference_window))
+        object.__setattr__(self, "output_path", str(self.output_path or ""))
+        if self.sample_range is not None:
+            raise ValueError("resync keeps every sample; leave sample_range empty")
+        if self.reference_window is None:
+            raise ValueError("reference_window is required (the feature to align on)")
+        window = self.reference_window
+        if window.start < 0 or not window.is_valid or window.count < 2:
+            raise ValueError(f"reference_window {window.as_tuple} is not a valid range")
+        if self.reference_trace < 0:
+            raise ValueError("reference_trace must not be negative")
+        if self.max_shift < 0:
+            raise ValueError("max_shift must not be negative")
+        if self.min_score is not None and not -1.0 <= self.min_score <= 1.0:
+            raise ValueError("min_score must be between -1 and 1")
+        if self.pad_mode not in RESYNC_PAD_MODES:
+            raise ValueError(f"pad_mode must be one of {RESYNC_PAD_MODES}, got {self.pad_mode!r}")
+        if self.output_mode not in RESYNC_OUTPUT_MODES:
+            raise ValueError(
+                f"output_mode must be one of {RESYNC_OUTPUT_MODES}, got {self.output_mode!r}"
+            )
+        if Path(self.resolved_output_path).resolve() == Path(self.file_path).resolve():
+            raise ValueError("output_path must differ from the input trace file")
+
+    @property
+    def resolved_output_path(self) -> str:
+        if self.output_path:
+            return str(Path(self.output_path).expanduser())
+        return str(default_resync_output(self.file_path, self.output_mode))
+
+    def search_range(self, sample_count: int) -> Range:
+        """The window widened by max_shift on both sides, clipped to the trace."""
+        window = self.reference_window
+        return Range(
+            max(0, window.start - self.max_shift),
+            min(sample_count, window.end + self.max_shift),
+        )
+
+    def check_fits(self, trace_count: int, sample_count: int) -> None:
+        if self.reference_trace >= trace_count:
+            raise ValueError(
+                f"reference_trace {self.reference_trace} is beyond the file's {trace_count} traces"
+            )
+        if self.reference_window.end > sample_count:
+            raise ValueError(
+                f"reference_window {self.reference_window.as_tuple} exceeds the "
+                f"file's {sample_count} samples"
+            )
+
+    def to_dict(self) -> dict:
+        data = super().to_dict()
+        data["reference_window"] = _range_to_json(self.reference_window)
+        return data
+
+
+def default_resync_output(file_path: str | Path, output_mode: str = "alignment") -> Path:
+    path = Path(file_path).expanduser()
+    if output_mode == "copy":
+        return path.with_name(f"{path.stem}_resync.h5")
+    return path.with_name(f"{path.stem}.resync.h5")
+
+
 CONFIG_TYPES: dict[str, type[AnalysisConfig]] = {
     TvlaConfig.ANALYSIS: TvlaConfig,
     CpaConfig.ANALYSIS: CpaConfig,
     ChosenConfig.ANALYSIS: ChosenConfig,
+    ResyncConfig.ANALYSIS: ResyncConfig,
 }
 
 

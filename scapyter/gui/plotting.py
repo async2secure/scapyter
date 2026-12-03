@@ -549,3 +549,52 @@ class RangeSelector:
     def _on_band(self, attr, old, new) -> None:
         if not self._quiet and self.band.left is not None and self.band.right is not None:
             self._notify(self.band.left, self.band.right)
+
+
+def histogram_figure(
+    values: np.ndarray,
+    title: str,
+    x_label: str,
+    *,
+    integer: bool = False,
+    bins: int = 50,
+    marker: float | None = None,
+    height: int = 260,
+):
+    """Bar histogram of ``values``; ``integer=True`` gives one bar per value
+    (when the spread allows). ``marker`` draws a dashed vertical line."""
+    values = np.asarray(values)
+    finite = values[np.isfinite(values)] if values.dtype.kind == "f" else values
+    if finite.size == 0:
+        finite = np.zeros(1)
+    lo, hi = float(finite.min()), float(finite.max())
+    if integer and hi - lo + 1 <= 200:
+        edges = np.arange(lo - 0.5, hi + 1.5)
+    else:
+        if hi == lo:
+            lo, hi = lo - 0.5, hi + 0.5
+        edges = np.linspace(lo, hi, bins + 1)
+    counts, edges = np.histogram(finite, bins=edges)
+
+    fig = figure(
+        title=title,
+        height=height,
+        sizing_mode="stretch_width",
+        tools="xpan,xwheel_zoom,box_zoom,reset,save",
+        x_axis_label=x_label,
+        y_axis_label="Traces",
+    )
+    fig.toolbar.logo = None
+    source = ColumnDataSource(
+        {"left": edges[:-1], "right": edges[1:], "top": counts, "count": counts}
+    )
+    bars = fig.quad(
+        left="left", right="right", bottom=0, top="top", source=source,
+        fill_color="#1f77b4", line_color="white", fill_alpha=0.8,
+    )
+    fig.add_tools(
+        HoverTool(renderers=[bars], tooltips=[("range", "@left{0.[00]} – @right{0.[00]}"), ("traces", "@count")])
+    )
+    if marker is not None:
+        fig.add_layout(Span(location=marker, dimension="height", line_color="red", line_dash="dashed"))
+    return fig

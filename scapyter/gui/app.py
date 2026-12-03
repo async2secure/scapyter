@@ -14,7 +14,11 @@ or inside Jupyter::
     app.cpa.report                  # ...and grab the last result as Python
 
 Every analysis tab can save its configuration as JSON and export an
-equivalent notebook of plain scapyter code ("Open as notebook").
+equivalent notebook of plain scapyter code ("Open as notebook"). Results can
+be saved to an HDF5 file and loaded back later without re-running::
+
+    from scapyter.application.results_io import load_report
+    report = load_report("traces_cpa_results.h5")
 """
 
 import argparse
@@ -34,11 +38,15 @@ from scapyter.application.analysis_runner import (
     ChosenReport,
     CpaReport,
     KeyRecoveryReport,
+    ResyncReport,
     TvlaReport,
     detect_chosen_groups,
     estimate_memory,
+    export_aligned,
+    preview_resync,
     run_chosen,
     run_cpa,
+    run_resync,
     run_tvla,
 )
 from scapyter.application.chosen_modes import CHOSEN_MODES
@@ -50,10 +58,14 @@ from scapyter.application.config import (
     ChosenConfig,
     ChosenGroup,
     CpaConfig,
+    RESYNC_PAD_MODES,
+    ResyncConfig,
     TvlaConfig,
     config_from_json,
+    default_resync_output,
 )
 from scapyter.application.notebook_export import config_to_notebook, notebook_to_bytes
+from scapyter.application.results_io import load_report, save_report
 from scapyter.domain.analysis.correlation.key_ranking import ranked_candidates
 from scapyter.domain.key_scheduler import key_rounds, round_keys
 from scapyter.domain.progress import AnalysisCancelled
@@ -61,13 +73,14 @@ from scapyter.domain.value_object import Range
 from scapyter.gui.plotting import (
     RangeSelector,
     correlation_figure,
+    histogram_figure,
     peak_correlation_figure,
     trace_figure,
     tvla_figure,
 )
 from scapyter.gui.recent_files import add_recent, load_recent
 from scapyter.gui.trace_source import FileTraceSource
-from scapyter.infrastructure.h5.readers.h5_project_file_reader import H5ProjectFileReader
+from scapyter.infrastructure.h5.resync_alignment import ResyncedReader, open_project_file
 
 MAX_VIEW_TRACES = 200
 # Previews up to this many values (traces x samples) are read into memory;
@@ -86,14 +99,22 @@ class ProjectState(param.Parameterized):
     metadata_fields = param.List(default=[])
     is_raw = param.Boolean(default=False)
     horiz_interval = param.Number(default=None, allow_None=True)
+    # set when file_path is a resync alignment file: the trace file it
+    # aligns, and a one-line summary of the alignment
+    aligned_source = param.String(default="")
+    alignment_summary = param.String(default="")
 
     @property
     def loaded(self) -> bool:
         return bool(self.file_path)
 
+    @property
+    def is_aligned(self) -> bool:
+        return bool(self.aligned_source)
+
     def load(self, file_path: str) -> None:
         file_path = str(Path(file_path).expanduser())
-        with H5ProjectFileReader(file_path) as reader:
+        with open_project_file(file_path) as reader:
             fields = reader.metadata_names  # no trace read: records can be huge
             info = dict(
                 trace_count=reader.trace_count,
@@ -101,7 +122,12 @@ class ProjectState(param.Parameterized):
                 metadata_fields=fields,
                 is_raw=reader.is_raw,
                 horiz_interval=reader.horiz_interval,
+                aligned_source="",
+                alignment_summary="",
             )
+            if isinstance(reader, ResyncedReader):
+                info["aligned_source"] = reader.source_path
+                info["alignment_summary"] = alignment_summary(reader)
         # file_path last, so watchers see the other values already updated
         self.param.update(**info, file_path=file_path)
 
@@ -109,7 +135,7 @@ class ProjectState(param.Parameterized):
         """The ``key`` metadata of the first trace, if the file records it."""
         if not self.loaded or "key" not in self.metadata_fields:
             return None
-        with H5ProjectFileReader(self.file_path) as reader:
+        with open_project_file(self.file_path) as reader:
             key = np.asarray(reader.get_metadata("key", Range(0, 1))[0], dtype=np.uint8)
         return key.tobytes()
 
@@ -124,7 +150,30 @@ class ProjectState(param.Parameterized):
         ]
         if self.horiz_interval:
             parts.append(f"sample period {self.horiz_interval:g} s")
-        return " · ".join(parts)
+        text = " · ".join(parts)
+        if self.is_aligned:
+            text += (
+                f"  \n↔️ **Aligned view** of `{self.aligned_source}` "
+                f"({self.alignment_summary}). Traces are shifted as they are read; "
+                "the trace file itself is unchanged."
+            )
+        return text
+
+
+def alignment_summary(reader: ResyncedReader) -> str:
+    alignment = reader.alignment
+    parts = [f"{alignment.trace_count:,} of {alignment.source_trace_count:,} traces"]
+    if alignment.config_json:
+        try:
+            config = config_from_json(alignment.config_json)
+        except ValueError:
+            config = None
+        if config is not None:
+            window = config.reference_window
+            parts.append(f"window {window.start}–{window.end} of trace {config.reference_trace}")
+    if len(alignment.shift):
+        parts.append(f"shifts {int(alignment.shift.min()):+d} … {int(alignment.shift.max()):+d}")
+    return ", ".join(parts)
 
 
 TRACE_SUFFIXES = {".h5", ".hdf5", ".he5", ".sx"}
@@ -233,6 +282,10 @@ class ProjectPanel(pn.viewable.Viewer):
             sizing_mode="stretch_width",
         )
         self.info = pn.pane.Markdown(state.describe(), sizing_mode="stretch_width")
+        self.open_original = pn.widgets.Button(
+            label="Open original traces", width=180, visible=state.is_aligned
+        )
+        self.open_original.on_click(lambda event: self.load(self.state.aligned_source))
         self.error = pn.pane.Alert(alert_type="danger", visible=False, sizing_mode="stretch_width")
 
         self.load_button.on_click(self._on_load)
@@ -260,6 +313,7 @@ class ProjectPanel(pn.viewable.Viewer):
         self.error.visible = False
         self.path_input.value = self.state.file_path
         self.info.object = self.state.describe()
+        self.open_original.visible = self.state.is_aligned
         self.browser_panel.visible = False
         self._refresh_recent(add_recent(self.state.file_path))
 
@@ -296,7 +350,7 @@ class ProjectPanel(pn.viewable.Viewer):
                 sizing_mode="stretch_width",
             ),
             self.browser_panel,
-            self.info,
+            pn.Row(self.info, self.open_original, sizing_mode="stretch_width"),
             self.error,
             sizing_mode="stretch_width",
         )
@@ -414,6 +468,12 @@ class TracePreview(pn.viewable.Viewer):
     The band and the First/End sample boxes stay in sync both ways.
     """
 
+    select_help = (
+        "**Drag on the plot to select the samples to analyse**; drag the edges "
+        "of the orange band to adjust it. Scroll to zoom, or pick another tool "
+        "(pan, box zoom) from the toolbar."
+    )
+
     def __init__(self, state: ProjectState, select: "RangeInputs | None" = None, **params):
         super().__init__(**params)
         self.state = state
@@ -476,7 +536,7 @@ class TracePreview(pn.viewable.Viewer):
             trace_range = Range(first, last)
             in_memory = trace_range.count * sample_range.count <= PREVIEW_IN_MEMORY_VALUES
             if in_memory:
-                with H5ProjectFileReader(self.state.file_path) as reader:
+                with open_project_file(self.state.file_path) as reader:
                     traces = np.asarray(
                         reader.get_batch(trace_range, sample_range=sample_range).traces
                     )
@@ -570,9 +630,7 @@ class TracePreview(pn.viewable.Viewer):
             "shifts from trace to trace. Scroll to zoom the time axis, drag to "
             "box-zoom, use the toolbar to pan or reset."
             if self.select is None
-            else "**Drag on the plot to select the samples to analyse**; drag the edges "
-            "of the orange band to adjust it. Scroll to zoom, or pick another tool "
-            "(pan, box zoom) from the toolbar."
+            else self.select_help
         )
         return pn.Column(
             pn.pane.Markdown(help_text),
@@ -612,10 +670,12 @@ def progress_status(fraction: float, elapsed: float) -> str:
 
 
 class AnalysisTab(pn.viewable.Viewer):
-    """Common run/cancel/progress, config save/load and notebook export."""
+    """Common run/cancel/progress, config and results save/load, notebook export."""
 
     analysis_name = ""
     config_type: type[AnalysisConfig] = AnalysisConfig
+    saves_results = True  # False for tabs whose output is a file of their own
+    preview_title = "Traces: select the sample range"
 
     def __init__(self, state: ProjectState, **params):
         super().__init__(**params)
@@ -653,6 +713,26 @@ class AnalysisTab(pn.viewable.Viewer):
         )
 
         self.results = pn.Column(sizing_mode="stretch_width")
+
+        # Results are saved/loaded by path on this machine (the app runs
+        # locally); browser up/downloads can't handle files this large.
+        self.results_path = pn.widgets.TextInput(
+            label="Results file (.h5)",
+            placeholder="/path/to/results.h5",
+            sizing_mode="stretch_width",
+            min_width=300,
+        )
+        self.save_results = pn.widgets.Button(
+            label="Save results", width=130, align="end", disabled=True
+        )
+        self.load_results = pn.widgets.Button(label="Load results", width=130, align="end")
+        self._results_path_auto = True
+        self._setting_results_path = False
+        self.results_path.param.watch(self._on_results_path_edited, "value")
+        self.save_results.on_click(self._on_save_results)
+        self.load_results.on_click(self._on_load_results)
+        state.param.watch(self._on_file_for_results, "file_path")
+        self._on_file_for_results()
 
         self._cancel = threading.Event()
         self._fraction = 0.0
@@ -765,6 +845,92 @@ class AnalysisTab(pn.viewable.Viewer):
         self.export_notebook.filename = self._download_name("ipynb")
         return io.BytesIO(notebook_to_bytes(config_to_notebook(config)))
 
+    # -- results --------------------------------------------------------- #
+    def default_results_path(self) -> str:
+        if not self.state.loaded:
+            return ""
+        trace_file = Path(self.state.file_path)
+        return str(trace_file.with_name(f"{trace_file.stem}_{self.analysis_name}_results.h5"))
+
+    def _set_results_path(self, path: str) -> None:
+        self._setting_results_path = True
+        try:
+            self.results_path.value = path
+        finally:
+            self._setting_results_path = False
+
+    def _on_results_path_edited(self, event) -> None:
+        if not self._setting_results_path:
+            self._results_path_auto = not event.new.strip()
+
+    def _on_file_for_results(self, event=None) -> None:
+        if self._results_path_auto:
+            self._set_results_path(self.default_results_path())
+
+    def _on_save_results(self, event=None) -> None:
+        if self.report is None:
+            self._show_message("Run the analysis (or load results) first.", "warning")
+            return
+        path = self.results_path.value.strip()
+        if not path:
+            self._show_message("Enter a file name for the results.", "danger")
+            return
+        try:
+            existed = Path(path).expanduser().exists()
+            saved = save_report(self.report, path)
+        except Exception as exc:
+            self._show_message(f"Could not save results: {exc}", "danger")
+            return
+        size = memory.format_bytes(saved.stat().st_size)
+        note = " (replaced the existing file)" if existed else ""
+        self._show_message(f"Results saved to `{saved}` ({size}){note}.", "success")
+
+    def _on_load_results(self, event=None) -> None:
+        path = self.results_path.value.strip()
+        if not path:
+            self._show_message("Enter the results file to load.", "danger")
+            return
+        try:
+            report = load_report(path)
+        except Exception as exc:
+            self._show_message(f"Could not load results: {exc}", "danger")
+            return
+        self.show_loaded_report(report, path)
+
+    def show_loaded_report(self, report, path: str) -> None:
+        """Show ``report`` and fill the form with its config.
+
+        The form (and the loaded trace file) follow the config when its trace
+        file is available; the results are shown either way, since they don't
+        need the traces.
+        """
+        config = report.config
+        if not isinstance(config, self.config_type):
+            self._show_message(
+                f"This file holds {config.ANALYSIS.upper()} results; load it in the "
+                f"{config.ANALYSIS.upper()} tab.",
+                "danger",
+            )
+            return
+        note = ""
+        if Path(config.file_path).exists():
+            try:
+                self.set_config(config)
+            except Exception as exc:
+                note = f" The settings could not be applied to the form: {exc}"
+        else:
+            note = (
+                f" Its trace file `{config.file_path}` was not found, so the form "
+                "was left unchanged."
+            )
+        self.report = report
+        self.results.clear()
+        self.show_report(report)
+        self.save_results.disabled = False
+        self._results_path_auto = False
+        self._set_results_path(path)
+        self._show_message(f"Loaded results from `{path}`.{note}", "warning" if note else "success")
+
     # -- running --------------------------------------------------------- #
     def _on_progress(self, done: int, total: int) -> None:
         # Called from the worker thread; only touches plain attributes.
@@ -796,28 +962,40 @@ class AnalysisTab(pn.viewable.Viewer):
         except ValueError as exc:
             self._show_message(str(exc), "danger")
             return
+        self.results.clear()
+        await self.run_job(
+            f"Running {self.analysis_name.upper()}…",
+            lambda on_progress: self.run_analysis(config, on_progress),
+            self._on_report,
+        )
 
+    def _on_report(self, report) -> None:
+        self.report = report
+        self.message.visible = False
+        self.save_results.disabled = False
+        self.show_report(report)
+
+    async def run_job(self, label: str, job, on_success) -> None:
+        """Run ``job(on_progress)`` in a worker thread with the progress bar
+        and Cancel button, then ``on_success(result)``."""
         self._cancel.clear()
         self._fraction = 0.0
         self._started = time.monotonic()
         self._set_running(True)
-        self._show_message(f"Running {self.analysis_name.upper()}…", "info")
-        self.results.clear()
+        self._show_message(label, "info")
         try:
             self._poller = pn.state.add_periodic_callback(self._sync_progress, PROGRESS_POLL_MS)
         except Exception:
             self._poller = None
 
         try:
-            report = await asyncio.to_thread(self.run_analysis, config, self._on_progress)
+            result = await asyncio.to_thread(job, self._on_progress)
         except AnalysisCancelled:
             self._show_message("Cancelled.", "warning")
         except Exception as exc:
             self._show_message(f"{type(exc).__name__}: {exc}", "danger")
         else:
-            self.report = report
-            self.message.visible = False
-            self.show_report(report)
+            on_success(result)
         finally:
             if self._poller is not None:
                 self._poller.stop()
@@ -837,7 +1015,7 @@ class AnalysisTab(pn.viewable.Viewer):
         return pn.Column(
             pn.Card(
                 self.preview,
-                title="Traces: select the sample range",
+                title=self.preview_title,
                 collapsible=True,
                 sizing_mode="stretch_width",
             ),
@@ -857,7 +1035,16 @@ class AnalysisTab(pn.viewable.Viewer):
             self.progress,
             self.progress_text,
             self.message,
+            *([self.results_row()] if self.saves_results else []),
             self.results,
+            sizing_mode="stretch_width",
+        )
+
+    def results_row(self):
+        return pn.Row(
+            self.results_path,
+            self.save_results,
+            self.load_results,
             sizing_mode="stretch_width",
         )
 
@@ -1197,7 +1384,7 @@ class ChosenTab(AnalysisTab):
             return
         try:
             trace_range, _ = self.ranges.ranges()
-            with H5ProjectFileReader(self.state.file_path) as reader:
+            with open_project_file(self.state.file_path) as reader:
                 groups = detect_chosen_groups(
                     reader, mode, trace_range or Range(0, self.state.trace_count)
                 )
@@ -1281,6 +1468,369 @@ class ChosenTab(AnalysisTab):
             self.groups_note,
         )
         return [self.mode_note, groups_editor]
+
+
+# ---------------------------------------------------------------------- #
+# Resync (cross-correlation alignment)
+# ---------------------------------------------------------------------- #
+RESYNC_OUTPUT_LABELS = {
+    "Alignment file (small)": "alignment",
+    "Aligned copy (full traces)": "copy",
+}
+RESYNC_OUTPUT_HELP = {
+    "alignment": "Writes only each trace's shift (a few bytes per trace). Open it like a "
+    "trace file: traces are shifted as they are read, the original stays unchanged.",
+    "copy": "Writes every aligned trace to a new trace file (as large as the original). "
+    "Use it to share aligned traces with other tools.",
+}
+
+
+class ResyncTab(AnalysisTab):
+    """Align jittered traces on a distinctive feature.
+
+    The orange band on the plot is the reference window: a feature of the
+    reference trace that every trace has (e.g. a clock-cycle pattern just
+    before the operation). Each trace is searched for it within ±max shift
+    samples and moved so the feature lines up.
+
+    By default only the shifts are saved, in a small alignment file that is
+    opened like a trace file. With an alignment file open, the tab instead
+    offers to write the aligned traces to a full copy.
+    """
+
+    analysis_name = "resync"
+    config_type = ResyncConfig
+    saves_results = False
+    preview_title = "Traces: drag to select the reference window"
+
+    def __init__(self, state: ProjectState, on_output=None, **params):
+        self.on_output = on_output  # called with the output path to open it
+        self.reference_trace = pn.widgets.IntInput(
+            label="Reference trace", value=0, start=0, width=130
+        )
+        self.max_shift = pn.widgets.IntInput(
+            label="Max shift (± samples)", value=50, start=0, width=160
+        )
+        self.drop_poor = pn.widgets.Checkbox(label="Drop poor matches", value=False, align="end")
+        self.min_score = pn.widgets.FloatInput(
+            label="Min correlation", value=0.5, start=-1.0, end=1.0, step=0.05, width=130,
+            disabled=True,
+        )
+        self.pad_mode = pn.widgets.Select(
+            label="Fill shifted-in samples", options=list(RESYNC_PAD_MODES), value="edge", width=170
+        )
+        self.output_mode = pn.widgets.RadioButtonGroup(
+            label="Save as", options=RESYNC_OUTPUT_LABELS, value="alignment", width=420
+        )
+        self.output_help = pn.pane.Markdown(RESYNC_OUTPUT_HELP["alignment"], margin=(0, 10))
+        self.output_path = pn.widgets.TextInput(
+            label="Output file (.h5)", sizing_mode="stretch_width", min_width=300
+        )
+        self.open_output = pn.widgets.Checkbox(
+            label="Open the aligned traces when done", value=True
+        )
+        # shown instead of the form when the project is an alignment file
+        self.aligned_note = pn.pane.Markdown(sizing_mode="stretch_width")
+        self.export_path = pn.widgets.TextInput(
+            label="Aligned copy (.h5)", sizing_mode="stretch_width", min_width=300
+        )
+        self.export_button = pn.widgets.Button(
+            label="Write aligned copy", color="primary", width=170, align="end"
+        )
+        self.original_button = pn.widgets.Button(
+            label="Open original traces", width=180, align="end"
+        )
+        self.export_cancel = pn.widgets.Button(
+            label="Cancel", width=100, align="end", disabled=True
+        )
+        self.preview_button = pn.widgets.Button(label="Preview alignment", width=160)
+        self.preview_note = pn.pane.Markdown(margin=(0, 10))
+        self.preview_plots = pn.Column(sizing_mode="stretch_width")
+        self.last_preview = None
+        self._output_auto = True
+        self._setting_output = False
+        super().__init__(state, **params)
+
+        self.preview.select_help = (
+            "**Drag on the plot to select the reference window**: a short, "
+            "distinctive feature that every trace has. Use *Preview alignment* to "
+            "check the choice before writing the file."
+        )
+        self.ranges.sample_start.label = "Window start"
+        self.ranges.sample_end.label = "Window end"
+        self.drop_poor.param.watch(self._on_drop_poor, "value")
+        self.output_path.param.watch(self._on_output_edited, "value")
+        self.output_mode.param.watch(self._on_output_mode, "value")
+        self.preview_button.on_click(self._on_preview)
+        self.export_button.on_click(self._on_export)
+        self.original_button.on_click(self._on_open_original)
+        self.export_cancel.on_click(self._on_cancel)
+        self.form = pn.Column(sizing_mode="stretch_width")
+        self.aligned_panel = pn.Column(
+            self.aligned_note,
+            pn.Row(self.export_path, self.export_button, self.export_cancel,
+                   self.original_button, sizing_mode="stretch_width"),
+            sizing_mode="stretch_width",
+        )
+        state.param.watch(self._on_file, "file_path")
+        self._on_file()
+
+    # -- widgets --------------------------------------------------------- #
+    def _on_drop_poor(self, event=None) -> None:
+        self.min_score.disabled = not self.drop_poor.value
+
+    def _on_output_edited(self, event) -> None:
+        if not self._setting_output:
+            self._output_auto = not event.new.strip()
+
+    def _set_output(self, path: str) -> None:
+        self._setting_output = True
+        try:
+            self.output_path.value = path
+        finally:
+            self._setting_output = False
+
+    def _on_output_mode(self, event=None) -> None:
+        self.output_help.object = RESYNC_OUTPUT_HELP[self.output_mode.value]
+        if self._output_auto and self.state.loaded and not self.state.is_aligned:
+            self._set_output(
+                str(default_resync_output(self.state.file_path, self.output_mode.value))
+            )
+
+    def _on_file(self, event=None) -> None:
+        aligned = self.state.is_aligned
+        self.form.visible = not aligned
+        self.aligned_panel.visible = aligned
+        if not self.state.loaded:
+            return
+        self.preview_plots.clear()
+        self.preview_note.object = ""
+        if aligned:
+            self.aligned_note.object = (
+                f"**This project is an aligned view** of `{self.state.aligned_source}` "
+                f"({self.state.alignment_summary}). Every tab already analyses the aligned "
+                "traces. To resync again, open the original traces; to share the aligned "
+                "traces with other tools, write a full copy."
+            )
+            self.export_path.value = str(
+                default_resync_output(self.state.aligned_source, "copy")
+            )
+            return
+        self.reference_trace.end = max(self.state.trace_count - 1, 0)
+        if self.reference_trace.value >= self.state.trace_count:
+            self.reference_trace.value = 0
+        if self._output_auto:
+            self._set_output(
+                str(default_resync_output(self.state.file_path, self.output_mode.value))
+            )
+
+    def _on_open_original(self, event=None) -> None:
+        if self.on_output is not None and self.state.is_aligned:
+            self.on_output(self.state.aligned_source)
+
+    async def _on_export(self, event=None) -> None:
+        if not self.state.is_aligned:
+            return
+        source, target = self.state.file_path, self.export_path.value.strip()
+        if not target:
+            self._show_message("Enter a file name for the aligned copy.", "danger")
+            return
+        batch_size = self.batch_size.value
+
+        def job(on_progress):
+            with open_project_file(source, as_volts=False) as reader:
+                return export_aligned(reader, target, batch_size, on_progress)
+
+        def done(path):
+            size = memory.format_bytes(Path(path).stat().st_size)
+            self._show_message(f"Wrote the aligned traces to `{path}` ({size}).", "success")
+
+        await self.run_job("Writing the aligned copy…", job, done)
+
+    def _set_running(self, running: bool) -> None:
+        super()._set_running(running)
+        self.export_button.disabled = running
+        self.export_cancel.disabled = not running
+        self.original_button.disabled = running
+        self.preview_button.disabled = running
+
+    def option_widgets(self):
+        return [
+            self.reference_trace,
+            self.max_shift,
+            self.pad_mode,
+            self.drop_poor,
+            self.min_score,
+        ]
+
+    def memory_widgets(self):
+        return []
+
+    def extra_sections(self) -> list:
+        return [
+            pn.Row(self.output_mode, self.output_help, sizing_mode="stretch_width"),
+            pn.Row(self.output_path, self.open_output, sizing_mode="stretch_width"),
+            pn.Row(
+                self.preview_button,
+                pn.pane.Markdown(
+                    "aligns the traces shown in the plot above, without writing anything",
+                    margin=(8, 10),
+                ),
+            ),
+            self.preview_note,
+            self.preview_plots,
+        ]
+
+    # -- config ---------------------------------------------------------- #
+    def build_config(self, **common) -> ResyncConfig:
+        window = common.pop("sample_range")
+        if window is None:
+            raise ValueError(
+                "Select the reference window: drag on the plot over a distinctive "
+                "feature (not the whole trace)."
+            )
+        return ResyncConfig(
+            **common,
+            sample_range=None,
+            reference_trace=self.reference_trace.value,
+            reference_window=window,
+            max_shift=self.max_shift.value,
+            min_score=self.min_score.value if self.drop_poor.value else None,
+            pad_mode=self.pad_mode.value,
+            output_mode=self.output_mode.value,
+            output_path=self.output_path.value.strip(),
+        )
+
+    def config_from_widgets(self) -> ResyncConfig:
+        config = super().config_from_widgets()
+        config.check_fits(self.state.trace_count, self.state.sample_count)
+        return config
+
+    def apply_config(self, config: ResyncConfig) -> None:
+        window = config.reference_window
+        self.ranges.sample_start.value, self.ranges.sample_end.value = window.as_tuple
+        self.reference_trace.value = config.reference_trace
+        self.max_shift.value = config.max_shift
+        self.drop_poor.value = config.min_score is not None
+        if config.min_score is not None:
+            self.min_score.value = config.min_score
+        self.pad_mode.value = config.pad_mode
+        self.output_mode.value = config.output_mode
+        self._output_auto = not config.output_path
+        self._set_output(config.resolved_output_path)
+
+    # -- preview --------------------------------------------------------- #
+    def _on_preview(self, event=None) -> None:
+        try:
+            config = self.config_from_widgets()
+            preview = preview_resync(
+                config, self.preview.first_trace.value, self.preview.trace_count.value
+            )
+        except Exception as exc:
+            self._show_message(str(exc), "danger")
+            return
+        self.message.visible = False
+        self.last_preview = preview
+        y_label = "Volts" if self.state.is_raw else "Amplitude"
+        figures = []
+        for title, data in (("Before", preview.before), ("After", preview.after)):
+            fig, _ = trace_figure(
+                data, preview.indices, preview.sample_start, y_label=y_label, height=300
+            )
+            fig.title.text = f"{title}: {len(preview.indices)} traces around the search range"
+            figures.append(pn.pane.Bokeh(fig, sizing_mode="stretch_width"))
+        rows = ", ".join(
+            f"{i}: {s:+d} ({c:.2f})"
+            for i, s, c in zip(preview.indices, preview.shifts, preview.scores)
+        )
+        limit = int(np.sum(np.abs(preview.shifts) >= config.max_shift)) if config.max_shift else 0
+        warning = (
+            f"  \n⚠️ {limit} trace(s) hit the ±{config.max_shift} limit: widen *Max shift* "
+            "or pick a more distinctive window."
+            if limit
+            else ""
+        )
+        self.preview_note.object = (
+            f"Shift (correlation) per trace: {rows}{warning}"
+        )
+        self.preview_plots[:] = figures
+
+    # -- running --------------------------------------------------------- #
+    def run_analysis(self, config, on_progress) -> ResyncReport:
+        return run_resync(config, on_progress=on_progress)
+
+    def show_report(self, report: ResyncReport) -> None:
+        shifts, scores = report.shifts, report.scores
+        size = memory.format_bytes(Path(report.output_path).stat().st_size)
+        written = (
+            f"✅ Wrote **{report.kept_count:,}** aligned traces to `{report.output_path}` ({size})"
+            if report.config.output_mode == "copy"
+            else f"✅ Aligned **{report.kept_count:,}** traces · alignment file "
+            f"`{report.output_path}` ({size}); open it like a trace file"
+        )
+        lines = [
+            written,
+            f"shift {int(shifts.min()):+d} … {int(shifts.max()):+d} samples "
+            f"(median {int(np.median(shifts)):+d}) · correlation {scores.min():.2f} … "
+            f"{scores.max():.2f} (median {np.median(scores):.2f})",
+        ]
+        if report.dropped_count:
+            lines.append(
+                f"Dropped {report.dropped_count:,} traces with correlation below "
+                f"{report.config.min_score:g}."
+            )
+        if report.at_search_limit:
+            lines.append(
+                f"⚠️ {report.at_search_limit:,} traces matched at the ±{report.config.max_shift} "
+                "limit and may be misaligned; widen *Max shift* if this is more than a few."
+            )
+        shift_fig = histogram_figure(shifts, "Shift per trace", "Shift (samples)", integer=True)
+        score_fig = histogram_figure(
+            scores, "Best-match correlation per trace", "Correlation",
+            marker=report.config.min_score,
+        )
+        self.results[:] = [
+            pn.pane.Markdown("  \n".join(lines)),
+            pn.Row(
+                pn.pane.Bokeh(shift_fig, sizing_mode="stretch_width"),
+                pn.pane.Bokeh(score_fig, sizing_mode="stretch_width"),
+                sizing_mode="stretch_width",
+            ),
+        ]
+        if self.open_output.value and self.on_output is not None:
+            self.on_output(report.output_path)
+
+    def __panel__(self):
+        self.form[:] = [
+            pn.Card(
+                self.preview,
+                title=self.preview_title,
+                collapsible=True,
+                sizing_mode="stretch_width",
+            ),
+            pn.FlexBox(self.ranges.row(), self.batch_size, sizing_mode="stretch_width"),
+            pn.FlexBox(*self.option_widgets(), sizing_mode="stretch_width"),
+            *self.extra_sections(),
+            pn.Row(
+                self.run_button,
+                self.cancel_button,
+                pn.Spacer(width=20),
+                self.save_config,
+                self.export_notebook,
+                self.load_config,
+                align="end",
+            ),
+            self.memory_note,
+        ]
+        return pn.Column(
+            self.aligned_panel,
+            self.form,
+            self.progress,
+            self.progress_text,
+            self.message,
+            self.results,
+            sizing_mode="stretch_width",
+        )
 
 
 # ---------------------------------------------------------------------- #
@@ -1393,6 +1943,7 @@ class ScapyterApp(pn.viewable.Viewer):
         self.tvla = TvlaTab(self.state)
         self.cpa = CpaTab(self.state)
         self.chosen = ChosenTab(self.state)
+        self.resync = ResyncTab(self.state, on_output=self.project.load)
         self.key_schedule = KeyScheduleTab(self.state)
         if file_path:
             self.project.load(str(file_path))
@@ -1403,6 +1954,7 @@ class ScapyterApp(pn.viewable.Viewer):
             self.project,
             pn.Tabs(
                 ("Traces", self.viewer),
+                ("Resync", self.resync),
                 ("TVLA", self.tvla),
                 ("CPA", self.cpa),
                 ("Chosen input", self.chosen),

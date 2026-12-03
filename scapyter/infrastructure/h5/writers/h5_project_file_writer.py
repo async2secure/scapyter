@@ -45,6 +45,7 @@ class H5ProjectFileWriter:
                 hf.create_dataset(
                     "traces",
                     (self.total_traces, sample_count),
+                    maxshape=(None, sample_count),
                     dtype=self.trace_dtype,
                     chunks=True,
                 )
@@ -66,7 +67,9 @@ class H5ProjectFileWriter:
                     hf.create_dataset(
                         path,
                         (self.total_traces, *data.shape[1:]),
+                        maxshape=(None, *data.shape[1:]),
                         dtype=data.dtype,
+                        chunks=True,
                     )
 
                 # Write the slice
@@ -81,3 +84,22 @@ class H5ProjectFileWriter:
 
             # Update cursor for the next batch
             self._batch_cursor += len(batch.traces)
+
+    @property
+    def written(self) -> int:
+        """Number of traces saved so far."""
+        return self._batch_cursor
+
+    def finish(self) -> None:
+        """Shrink the datasets to the traces actually written.
+
+        Needed when fewer than ``total_traces`` were saved (e.g. some traces
+        were dropped); harmless otherwise.
+        """
+        if self._batch_cursor == self.total_traces:
+            return
+        with h5py.File(self.file_path, "a") as hf:
+            if "traces" in hf:
+                hf["traces"].resize(self._batch_cursor, axis=0)
+            for dataset in hf.get("metadata", {}).values():
+                dataset.resize(self._batch_cursor, axis=0)

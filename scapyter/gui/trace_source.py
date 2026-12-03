@@ -19,7 +19,7 @@ import numpy as np
 
 from scapyter.domain.value_object import Range
 from scapyter.gui.plotting import CHUNK_SAMPLES, envelope
-from scapyter.infrastructure.h5.readers.h5_project_file_reader import H5ProjectFileReader
+from scapyter.infrastructure.h5.resync_alignment import open_project_file
 
 
 class FileTraceSource:
@@ -52,7 +52,7 @@ class FileTraceSource:
             self._cache.move_to_end(key)
             return self._cache[key]
 
-        with H5ProjectFileReader(self.file_path) as reader:
+        with open_project_file(self.file_path) as reader:
 
             def read(a: int, b: int) -> np.ndarray:
                 self.reads += b - a
