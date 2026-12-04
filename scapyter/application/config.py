@@ -418,6 +418,7 @@ class SnrConfig(AnalysisConfig):
 
 
 RESYNC_PAD_MODES = ("edge", "zero")
+MAX_REFINE_ITERATIONS = 10
 # alignment: a small file of shifts, applied when traces are read
 # copy: a new trace file with the aligned traces
 RESYNC_OUTPUT_MODES = ("alignment", "copy")
@@ -440,6 +441,15 @@ class ResyncConfig(AnalysisConfig):
         "copy" writes the aligned traces to a new trace file.
     output_path: file to write; empty means ``<input>.resync.h5``
         (alignment) or ``<input>_resync.h5`` (copy) next to the input.
+    subsample: find shifts between samples (parabolic fit of the
+        correlation peak) and interpolate traces when shifting them. Aligned
+        traces are then floats (volts), even from a raw file.
+    refine_iterations: replace the single reference trace's window by the
+        mean of the aligned windows of ``refine_traces`` traces, this many
+        times (0: use the reference trace as is). Averaging removes the
+        reference's own noise, so every trace matches more reliably.
+    refine_traces: how many traces (from the start of ``trace_range``)
+        build the refined reference.
     """
 
     ANALYSIS: ClassVar[str] = "resync"
@@ -451,10 +461,17 @@ class ResyncConfig(AnalysisConfig):
     pad_mode: str = "edge"
     output_mode: str = "alignment"
     output_path: str = ""
+    subsample: bool = False
+    refine_iterations: int = 0
+    refine_traces: int = 500
 
     def __post_init__(self):
         super().__post_init__()
         object.__setattr__(self, "reference_window", _range_from_json(self.reference_window))
+        if not 0 <= self.refine_iterations <= MAX_REFINE_ITERATIONS:
+            raise ValueError(f"refine_iterations must be between 0 and {MAX_REFINE_ITERATIONS}")
+        if self.refine_traces < 2:
+            raise ValueError("refine_traces must be at least 2")
         object.__setattr__(self, "output_path", str(self.output_path or ""))
         if self.sample_range is not None:
             raise ValueError("resync keeps every sample; leave sample_range empty")
@@ -517,6 +534,69 @@ def default_resync_output(file_path: str | Path, output_mode: str = "alignment")
 
 
 @dataclass(frozen=True)
+class ElasticConfig(AnalysisConfig):
+    """Elastic alignment (DTW) of a region of every trace, written to a new
+    trace file.
+
+    ``sample_range`` is the region to align (None: whole traces); the output
+    holds only those samples, as float32 volts with every metadata field.
+    Each trace is warped onto the reference (trace ``reference_trace`` over
+    the region, refined ``refine_iterations`` times into the mean of the
+    first ``refine_traces`` warped traces). See
+    ``scapyter.domain.signal_processing.resync.elastic`` for band, smooth
+    and penalty. Remove large global shifts first (resync), so ``band`` only
+    has to cover the local drift.
+
+    output_path: file to write; empty means ``<input>_elastic.h5``.
+    """
+
+    ANALYSIS: ClassVar[str] = "elastic"
+
+    reference_trace: int = 0
+    band: int = 20
+    smooth: int = 3
+    penalty: float = 1.0
+    refine_iterations: int = 2
+    refine_traces: int = 200
+    output_path: str = ""
+
+    def __post_init__(self):
+        super().__post_init__()
+        object.__setattr__(self, "output_path", str(self.output_path or ""))
+        if self.reference_trace < 0:
+            raise ValueError("reference_trace must not be negative")
+        if self.band < 1:
+            raise ValueError("band must be at least 1 sample")
+        if self.smooth < 0:
+            raise ValueError("smooth must not be negative")
+        if self.penalty < 0:
+            raise ValueError("penalty must not be negative")
+        if not 0 <= self.refine_iterations <= MAX_REFINE_ITERATIONS:
+            raise ValueError(f"refine_iterations must be between 0 and {MAX_REFINE_ITERATIONS}")
+        if self.refine_traces < 2:
+            raise ValueError("refine_traces must be at least 2")
+        if Path(self.resolved_output_path).resolve() == Path(self.file_path).resolve():
+            raise ValueError("output_path must differ from the input trace file")
+
+    @property
+    def resolved_output_path(self) -> str:
+        if self.output_path:
+            return str(Path(self.output_path).expanduser())
+        return str(_derived_output(self.file_path, "elastic"))
+
+    def check_fits(self, trace_count: int, sample_count: int) -> None:
+        region = self.resolve_ranges(trace_count, sample_count).sample_range
+        if self.reference_trace >= trace_count:
+            raise ValueError(
+                f"reference_trace {self.reference_trace} is beyond the file's {trace_count} traces"
+            )
+        if self.band >= region.count:
+            raise ValueError(
+                f"band {self.band} must be smaller than the region ({region.count} samples)"
+            )
+
+
+@dataclass(frozen=True)
 class FilterConfig(AnalysisConfig):
     """Filter every trace and write the result to a new trace file.
 
@@ -574,11 +654,19 @@ class FilterConfig(AnalysisConfig):
         return str(default_filter_output(self.file_path))
 
 
-def default_filter_output(file_path: str | Path) -> Path:
+def _derived_output(file_path: str | Path, suffix: str) -> Path:
     path = Path(file_path).expanduser()
     # an alignment file is named <traces>.resync.h5: keep it readable
     stem = path.name[: -len(".h5")] if path.name.endswith(".h5") else path.stem
-    return path.with_name(f"{stem.replace('.', '_')}_filtered.h5")
+    return path.with_name(f"{stem.replace('.', '_')}_{suffix}.h5")
+
+
+def default_filter_output(file_path: str | Path) -> Path:
+    return _derived_output(file_path, "filtered")
+
+
+def default_elastic_output(file_path: str | Path) -> Path:
+    return _derived_output(file_path, "elastic")
 
 
 CONFIG_TYPES: dict[str, type[AnalysisConfig]] = {
@@ -588,6 +676,7 @@ CONFIG_TYPES: dict[str, type[AnalysisConfig]] = {
     ResyncConfig.ANALYSIS: ResyncConfig,
     SnrConfig.ANALYSIS: SnrConfig,
     FilterConfig.ANALYSIS: FilterConfig,
+    ElasticConfig.ANALYSIS: ElasticConfig,
 }
 
 

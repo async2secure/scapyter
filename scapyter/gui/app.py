@@ -37,6 +37,7 @@ from scapyter.application import memory
 from scapyter.application.analysis_runner import (
     ChosenReport,
     CpaReport,
+    ElasticReport,
     FilterReport,
     KeyRecoveryReport,
     ResyncReport,
@@ -46,10 +47,12 @@ from scapyter.application.analysis_runner import (
     detect_chosen_groups,
     estimate_memory,
     export_aligned,
+    preview_elastic,
     preview_filter,
     preview_resync,
     run_chosen,
     run_cpa,
+    run_elastic,
     run_filter,
     run_resync,
     run_snr,
@@ -65,12 +68,14 @@ from scapyter.application.config import (
     ChosenConfig,
     ChosenGroup,
     CpaConfig,
+    ElasticConfig,
     FilterConfig,
     RESYNC_PAD_MODES,
     ResyncConfig,
     SnrConfig,
     TvlaConfig,
     config_from_json,
+    default_elastic_output,
     default_filter_output,
     default_resync_output,
 )
@@ -102,7 +107,11 @@ from scapyter.gui.plotting import (
 )
 from scapyter.gui.recent_files import add_recent, load_recent
 from scapyter.gui.trace_source import FileTraceSource
-from scapyter.infrastructure.h5.resync_alignment import ResyncedReader, open_project_file
+from scapyter.infrastructure.h5.resync_alignment import (
+    ResyncedReader,
+    open_for_export,
+    open_project_file,
+)
 
 MAX_VIEW_TRACES = 200
 # Previews up to this many values (traces x samples) are read into memory;
@@ -184,6 +193,12 @@ class ProjectState(param.Parameterized):
         return text
 
 
+def format_shift(shift) -> str:
+    """``+3`` for whole-sample shifts, ``+2.47`` for sub-sample ones."""
+    shift = float(shift)
+    return f"{int(shift):+d}" if shift.is_integer() else f"{shift:+.2f}"
+
+
 def alignment_summary(reader: ResyncedReader) -> str:
     alignment = reader.alignment
     parts = [f"{alignment.trace_count:,} of {alignment.source_trace_count:,} traces"]
@@ -196,7 +211,9 @@ def alignment_summary(reader: ResyncedReader) -> str:
             window = config.reference_window
             parts.append(f"window {window.start}–{window.end} of trace {config.reference_trace}")
     if len(alignment.shift):
-        parts.append(f"shifts {int(alignment.shift.min()):+d} … {int(alignment.shift.max()):+d}")
+        parts.append(
+            f"shifts {format_shift(alignment.shift.min())} … {format_shift(alignment.shift.max())}"
+        )
     return ", ".join(parts)
 
 
@@ -1852,6 +1869,18 @@ class ResyncTab(AnalysisTab):
             label="Max shift (± samples)", value=50, start=0, width=160
         )
         self.drop_poor = pn.widgets.Checkbox(label="Drop poor matches", value=False, align="end")
+        self.subsample = pn.widgets.Checkbox(label="Sub-sample shifts", value=False, align="end")
+        self.method_note = pn.pane.Markdown(margin=(0, 10))
+        self.refine_iterations = pn.widgets.IntInput(
+            label="Refine reference (rounds)", value=0, start=0, end=10, width=180,
+            description="0 = match every trace to the reference trace's window. 1-3 = "
+            "replace it by the mean of the aligned windows of many traces: less noise, "
+            "more reliable matches.",
+        )
+        self.refine_traces = pn.widgets.IntInput(
+            label="Refine with traces", value=500, start=2, width=140, disabled=True,
+        )
+        self.refine_traces.param.watch(lambda event: self._on_refine(), "value")
         self.min_score = pn.widgets.FloatInput(
             label="Min correlation", value=0.5, start=-1.0, end=1.0, step=0.05, width=130,
             disabled=True,
@@ -1899,6 +1928,8 @@ class ResyncTab(AnalysisTab):
         self.ranges.sample_start.label = "Window start"
         self.ranges.sample_end.label = "Window end"
         self.drop_poor.param.watch(self._on_drop_poor, "value")
+        self.refine_iterations.param.watch(self._on_refine, "value")
+        self.subsample.param.watch(self._on_refine, "value")
         self.output_path.param.watch(self._on_output_edited, "value")
         self.output_mode.param.watch(self._on_output_mode, "value")
         self.preview_button.on_click(self._on_preview)
@@ -1918,6 +1949,24 @@ class ResyncTab(AnalysisTab):
     # -- widgets --------------------------------------------------------- #
     def _on_drop_poor(self, event=None) -> None:
         self.min_score.disabled = not self.drop_poor.value
+
+    def _on_refine(self, event=None) -> None:
+        rounds = self.refine_iterations.value or 0
+        self.refine_traces.disabled = not rounds
+        notes = []
+        if self.subsample.value:
+            notes.append(
+                "**Sub-sample:** each match is located between samples and traces are "
+                "interpolated when shifted; useful when a clock cycle spans only a few "
+                "samples. Aligned traces are floats (volts), even from a raw file."
+            )
+        if rounds:
+            notes.append(
+                f"**Refined reference:** the window is replaced by the mean of the aligned "
+                f"windows of the first {self.refine_traces.value:,} traces, {rounds} time(s); "
+                "the average has less noise than one trace, so matches are more reliable."
+            )
+        self.method_note.object = "  \n".join(notes)
 
     def _on_output_edited(self, event) -> None:
         if not self._setting_output:
@@ -1978,7 +2027,7 @@ class ResyncTab(AnalysisTab):
         batch_size = self.batch_size.value
 
         def job(on_progress):
-            with open_project_file(source, as_volts=False) as reader:
+            with open_for_export(source) as reader:
                 return export_aligned(reader, target, batch_size, on_progress)
 
         def done(path):
@@ -2001,6 +2050,9 @@ class ResyncTab(AnalysisTab):
             self.pad_mode,
             self.drop_poor,
             self.min_score,
+            self.subsample,
+            self.refine_iterations,
+            self.refine_traces,
         ]
 
     def memory_widgets(self):
@@ -2008,6 +2060,7 @@ class ResyncTab(AnalysisTab):
 
     def extra_sections(self) -> list:
         return [
+            self.method_note,
             pn.Row(self.output_mode, self.output_help, sizing_mode="stretch_width"),
             pn.Row(self.output_path, self.open_output, sizing_mode="stretch_width"),
             pn.Row(
@@ -2039,6 +2092,9 @@ class ResyncTab(AnalysisTab):
             pad_mode=self.pad_mode.value,
             output_mode=self.output_mode.value,
             output_path=self.output_path.value.strip(),
+            subsample=self.subsample.value,
+            refine_iterations=self.refine_iterations.value or 0,
+            refine_traces=self.refine_traces.value or 500,
         )
 
     def config_from_widgets(self) -> ResyncConfig:
@@ -2055,6 +2111,9 @@ class ResyncTab(AnalysisTab):
         if config.min_score is not None:
             self.min_score.value = config.min_score
         self.pad_mode.value = config.pad_mode
+        self.subsample.value = config.subsample
+        self.refine_iterations.value = config.refine_iterations
+        self.refine_traces.value = config.refine_traces
         self.output_mode.value = config.output_mode
         self._output_auto = not config.output_path
         self._set_output(config.resolved_output_path)
@@ -2080,7 +2139,7 @@ class ResyncTab(AnalysisTab):
             fig.title.text = f"{title}: {len(preview.indices)} traces around the search range"
             figures.append(pn.pane.Bokeh(fig, sizing_mode="stretch_width"))
         rows = ", ".join(
-            f"{i}: {s:+d} ({c:.2f})"
+            f"{i}: {format_shift(s)} ({c:.2f})"
             for i, s, c in zip(preview.indices, preview.shifts, preview.scores)
         )
         limit = int(np.sum(np.abs(preview.shifts) >= config.max_shift)) if config.max_shift else 0
@@ -2110,8 +2169,8 @@ class ResyncTab(AnalysisTab):
         )
         lines = [
             written,
-            f"shift {int(shifts.min()):+d} … {int(shifts.max()):+d} samples "
-            f"(median {int(np.median(shifts)):+d}) · correlation {scores.min():.2f} … "
+            f"shift {format_shift(shifts.min())} … {format_shift(shifts.max())} samples "
+            f"(median {format_shift(np.median(shifts))}) · correlation {scores.min():.2f} … "
             f"{scores.max():.2f} (median {np.median(scores):.2f})",
         ]
         if report.dropped_count:
@@ -2124,7 +2183,9 @@ class ResyncTab(AnalysisTab):
                 f"⚠️ {report.at_search_limit:,} traces matched at the ±{report.config.max_shift} "
                 "limit and may be misaligned; widen *Max shift* if this is more than a few."
             )
-        shift_fig = histogram_figure(shifts, "Shift per trace", "Shift (samples)", integer=True)
+        shift_fig = histogram_figure(
+            shifts, "Shift per trace", "Shift (samples)", integer=not report.config.subsample
+        )
         score_fig = histogram_figure(
             scores, "Best-match correlation per trace", "Correlation",
             marker=report.config.min_score,
@@ -2171,6 +2232,220 @@ class ResyncTab(AnalysisTab):
             self.results,
             sizing_mode="stretch_width",
         )
+
+
+# ---------------------------------------------------------------------- #
+# Elastic alignment (DTW)
+# ---------------------------------------------------------------------- #
+class ElasticTab(AnalysisTab):
+    """Warp each trace onto a reference with dynamic time warping.
+
+    For misalignment that changes along the trace (unstable clock, random
+    delays), which one shift per trace can't fix. The orange band selects
+    the region to align; the output file holds that region, aligned.
+    """
+
+    analysis_name = "elastic"
+    config_type = ElasticConfig
+    saves_results = False
+    preview_title = "Traces: drag to select the region to align"
+
+    def __init__(self, state: ProjectState, on_output=None, **params):
+        self.on_output = on_output
+        self.reference_trace = pn.widgets.IntInput(label="Reference trace", value=0, start=0, width=130)
+        self.band = pn.widgets.IntInput(
+            label="Max warp (± samples)", value=20, start=1, width=160,
+            description="The most any point may move. Cost grows with it; remove large "
+            "global shifts with the cross-correlation resync first.",
+        )
+        self.smooth = pn.widgets.IntInput(
+            label="Smoothing (samples)", value=3, start=0, width=150,
+            description="Moving average used only to find the warp, so noise doesn't pull "
+            "it around. Keep it below a clock period (0 = none).",
+        )
+        self.penalty = pn.widgets.FloatInput(
+            label="Warp penalty", value=1.0, start=0.0, step=0.1, width=120,
+            description="Cost of each stretch or squeeze. Higher keeps the warp straighter "
+            "where traces already agree (0 = plain DTW).",
+        )
+        self.refine_iterations = pn.widgets.IntInput(
+            label="Refine reference (rounds)", value=2, start=0, end=10, width=180,
+            description="Replace the reference trace by the mean of the warped traces, this "
+            "many times: less noise, better warps.",
+        )
+        self.refine_traces = pn.widgets.IntInput(label="Refine with traces", value=200, start=2, width=140)
+        self.output_path = pn.widgets.TextInput(
+            label="Aligned traces (.h5)", sizing_mode="stretch_width", min_width=300
+        )
+        self.open_output = pn.widgets.Checkbox(label="Open the aligned traces when done", value=True)
+        self.preview_button = pn.widgets.Button(label="Preview alignment", width=160)
+        self.preview_note = pn.pane.Markdown(margin=(0, 10))
+        self.preview_plots = pn.Column(sizing_mode="stretch_width")
+        self.last_preview = None
+        self._output_auto = True
+        self._setting_output = False
+        super().__init__(state, **params)
+        self.run_button.label = "Write aligned traces"
+        self.run_button.width = 180
+        self.preview.select_help = (
+            "**Drag on the plot to select the region to align** (whole traces if none). "
+            "Start and end it where traces agree: the warp is pinned at both ends."
+        )
+        self.refine_iterations.param.watch(self._on_refine, "value")
+        self.output_path.param.watch(self._on_output_edited, "value")
+        self.preview_button.on_click(self._on_preview)
+        state.param.watch(self._on_file, "file_path")
+        self._on_file()
+
+    def _on_refine(self, event=None) -> None:
+        self.refine_traces.disabled = not self.refine_iterations.value
+
+    def _on_output_edited(self, event) -> None:
+        if not self._setting_output:
+            self._output_auto = not event.new.strip()
+
+    def _set_output(self, path: str) -> None:
+        self._setting_output = True
+        try:
+            self.output_path.value = path
+        finally:
+            self._setting_output = False
+
+    def _on_file(self, event=None) -> None:
+        self.preview_plots.clear()
+        self.preview_note.object = ""
+        if not self.state.loaded:
+            return
+        self.reference_trace.end = max(self.state.trace_count - 1, 0)
+        if self.reference_trace.value >= self.state.trace_count:
+            self.reference_trace.value = 0
+        if self._output_auto:
+            self._set_output(str(default_elastic_output(self.state.file_path)))
+
+    def _set_running(self, running: bool) -> None:
+        super()._set_running(running)
+        self.preview_button.disabled = running
+
+    def option_widgets(self):
+        return [self.reference_trace, self.band, self.smooth, self.penalty,
+                self.refine_iterations, self.refine_traces]
+
+    def memory_widgets(self):
+        return [self.band]
+
+    def extra_sections(self) -> list:
+        return [
+            pn.pane.Markdown(
+                "Use this when one shift per trace isn't enough: the start of the region "
+                "lines up after resync but the end is still smeared. Each sample of the "
+                "reference takes the mean of the trace samples matched to it, so the "
+                "output keeps the reference's timing. Writes a new trace file with the "
+                "region only."
+            ),
+            pn.Row(self.output_path, self.open_output, sizing_mode="stretch_width"),
+            pn.Row(
+                self.preview_button,
+                pn.pane.Markdown(
+                    "aligns the traces plotted above, without writing anything", margin=(8, 10)
+                ),
+            ),
+            self.preview_note,
+            self.preview_plots,
+        ]
+
+    # -- config ---------------------------------------------------------- #
+    def build_config(self, **common) -> ElasticConfig:
+        return ElasticConfig(
+            **common,
+            reference_trace=self.reference_trace.value,
+            band=self.band.value,
+            smooth=self.smooth.value or 0,
+            penalty=self.penalty.value or 0.0,
+            refine_iterations=self.refine_iterations.value or 0,
+            refine_traces=self.refine_traces.value or 200,
+            output_path=self.output_path.value.strip(),
+        )
+
+    def config_from_widgets(self) -> ElasticConfig:
+        config = super().config_from_widgets()
+        config.check_fits(self.state.trace_count, self.state.sample_count)
+        return config
+
+    def apply_config(self, config: ElasticConfig) -> None:
+        self.reference_trace.value = config.reference_trace
+        self.band.value = config.band
+        self.smooth.value = config.smooth
+        self.penalty.value = config.penalty
+        self.refine_iterations.value = config.refine_iterations
+        self.refine_traces.value = config.refine_traces
+        self._output_auto = not config.output_path
+        self._set_output(config.resolved_output_path)
+
+    # -- preview --------------------------------------------------------- #
+    def _on_preview(self, event=None) -> None:
+        try:
+            config = self.config_from_widgets()
+            preview = preview_elastic(
+                config, self.preview.first_trace.value, self.preview.trace_count.value
+            )
+        except Exception as exc:
+            self._show_message(str(exc), "danger")
+            return
+        self.message.visible = False
+        self.last_preview = preview
+        y_label = "Volts" if self.state.is_raw else "Amplitude"
+        figures = []
+        for title, data in (("Before", preview.before), ("After", preview.after.warped)):
+            fig, _ = trace_figure(data, preview.indices, preview.sample_start, y_label=y_label, height=300)
+            fig.title.text = f"{title}: traces {preview.indices[0]}–{preview.indices[-1]}"
+            figures.append(pn.pane.Bokeh(fig, sizing_mode="stretch_width"))
+        result = preview.after
+        reached = int(np.sum(result.at_band(config.band)))
+        self.preview_note.object = (
+            f"Mean move {result.deviation.mean():.2f} samples (largest {int(result.max_deviation.max())}) · "
+            f"path cost {result.cost.min():.2f} … {result.cost.max():.2f} (lower = better match)"
+            + (
+                f"  \n⚠️ {reached} trace(s) reached the ±{config.band} limit: widen *Max warp*, "
+                "or resync first if the traces are shifted as a whole."
+                if reached
+                else ""
+            )
+        )
+        self.preview_plots[:] = figures
+
+    # -- running --------------------------------------------------------- #
+    def run_analysis(self, config, on_progress) -> ElasticReport:
+        return run_elastic(config, on_progress=on_progress)
+
+    def show_report(self, report: ElasticReport) -> None:
+        size = memory.format_bytes(Path(report.output_path).stat().st_size)
+        lines = [
+            f"✅ Wrote **{report.trace_count:,}** elastically aligned traces "
+            f"(samples {report.sample_range.start:,}–{report.sample_range.end:,}) to "
+            f"`{report.output_path}` ({size}).",
+            f"Mean move {report.deviation.mean():.2f} samples per trace (median "
+            f"{np.median(report.deviation):.2f}) · path cost median {np.median(report.cost):.2f}.",
+        ]
+        if report.at_band:
+            lines.append(
+                f"⚠️ {report.at_band:,} traces reached the ±{report.config.band} limit and may be "
+                "under-aligned; widen *Max warp* if this is more than a few."
+            )
+        move_fig = histogram_figure(
+            report.deviation, "Mean samples moved per trace", "Samples",
+            marker=None,
+        )
+        cost_fig = histogram_figure(report.cost, "Path cost per trace (lower = better)", "Cost")
+        self.results[:] = [
+            pn.pane.Markdown("  \n".join(lines)),
+            pn.Row(
+                pn.pane.Bokeh(move_fig, sizing_mode="stretch_width"),
+                pn.pane.Bokeh(cost_fig, sizing_mode="stretch_width"),
+                sizing_mode="stretch_width",
+            ),
+        ]
+        if self.open_output.value and self.on_output is not None:
+            self.on_output(report.output_path)
 
 
 # ---------------------------------------------------------------------- #
@@ -2751,6 +3026,7 @@ class ScapyterApp(pn.viewable.Viewer):
         self.cpa = CpaTab(self.state)
         self.chosen = ChosenTab(self.state)
         self.resync = ResyncTab(self.state, on_output=self.project.load)
+        self.elastic = ElasticTab(self.state, on_output=self.project.load)
         self.frequency = FrequencyTab(self.state, on_output=self.project.load)
         self.key_schedule = KeyScheduleTab(self.state)
         if file_path:
@@ -2774,7 +3050,15 @@ class ScapyterApp(pn.viewable.Viewer):
                         sizing_mode="stretch_width",
                     ),
                 ),
-                ("Resync", self.resync),
+                (
+                    "Resync",
+                    pn.Tabs(
+                        ("Shift (cross-correlation)", self.resync),
+                        ("Elastic (DTW)", self.elastic),
+                        dynamic=False,
+                        sizing_mode="stretch_width",
+                    ),
+                ),
                 ("Frequency", self.frequency),
                 ("TVLA", self.tvla),
                 ("SNR", self.snr),

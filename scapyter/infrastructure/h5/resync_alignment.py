@@ -16,7 +16,9 @@ Layout::
                                source_sample_count, fingerprint, pad_mode,
                                config (JSON, optional)
     /source_trace       int64, index in the trace file of each kept trace
-    /shift              int64, samples the trace is moved left (right if < 0)
+    /shift              int64, samples the trace is moved left (right if < 0);
+                        float64 for sub-sample alignment (format version 2):
+                        traces are then interpolated as they are read
     /score              float32, match quality (NCC) of each kept trace
 
 The fingerprint (shape plus a hash of a few samples) catches an alignment file
@@ -32,11 +34,12 @@ import h5py
 import numpy as np
 
 from scapyter.domain.repository.project_file_reader import ProjectFileReader
+from scapyter.domain.signal_processing.resync.shift import CUBIC_MARGIN, is_integral, shifted_window
 from scapyter.domain.value_object import Batch, Range
 from scapyter.infrastructure.h5.readers.h5_project_file_reader import H5ProjectFileReader
 
 FORMAT = "scapyter-resync"
-VERSION = 1
+VERSION = 2  # 2 adds fractional shifts; files with whole shifts are still written as 1
 PAD_MODES = ("edge", "zero")
 _FINGERPRINT_SAMPLES = 4096  # per probed trace, from each end
 
@@ -76,7 +79,9 @@ class ResyncAlignment:
     def __post_init__(self):
         source = np.asarray(self.source_trace, dtype=np.int64)
         object.__setattr__(self, "source_trace", source)
-        object.__setattr__(self, "shift", np.asarray(self.shift, dtype=np.int64))
+        shift = np.asarray(self.shift)
+        shift = shift.astype(np.int64) if is_integral(shift) else shift.astype(np.float64)
+        object.__setattr__(self, "shift", shift)
         object.__setattr__(self, "score", np.asarray(self.score, dtype=np.float32))
         if not (len(source) == len(self.shift) == len(self.score)):
             raise ValueError("source_trace, shift and score must have the same length")
@@ -93,6 +98,12 @@ class ResyncAlignment:
     def trace_count(self) -> int:
         return len(self.source_trace)
 
+    @property
+    def fractional(self) -> bool:
+        """Sub-sample shifts: traces are interpolated, so they come out as
+        floats (and raw ADC codes can't be kept)."""
+        return self.shift.dtype.kind == "f"
+
     # -- files ------------------------------------------------------------ #
     def save(self, path: str | Path, source_file: str | Path) -> Path:
         """Write the alignment for ``source_file`` to ``path`` (replacing it)."""
@@ -103,7 +114,7 @@ class ResyncAlignment:
         try:
             with h5py.File(partial, "w") as hf:
                 hf.attrs["format"] = FORMAT
-                hf.attrs["version"] = VERSION
+                hf.attrs["version"] = VERSION if self.fractional else 1
                 hf.attrs["source_file"] = os.path.relpath(source_abs, path.parent.resolve())
                 hf.attrs["source_file_abs"] = str(source_abs)
                 hf.attrs["source_trace_count"] = self.source_trace_count
@@ -246,19 +257,22 @@ class ResyncedReader(ProjectFileReader):
             empty = self.source.get_batch(Range(0, 0), sample_range)
             return Batch(indices=indices, traces=empty.traces, metadata=empty.metadata)
 
-        # One read covering every trace's shifted window. It includes sample
-        # 0 / the last sample whenever a window runs off that end (edge fill).
-        lo = int(np.clip(a + shifts.min(), 0, n_samples - 1))
-        hi = int(np.clip(b + shifts.max(), lo + 1, n_samples))
+        # One read covering every trace's shifted window (plus the samples
+        # interpolation needs). It includes sample 0 / the last sample
+        # whenever a window runs off that end (edge fill).
+        before, after = CUBIC_MARGIN if self.alignment.fractional else (0, 0)
+        lo = int(np.clip(np.floor(a + shifts.min()) - before, 0, n_samples - 1))
+        hi = int(np.clip(np.floor(b + shifts.max()) + 1 + after, lo + 1, n_samples))
         block = self.source.get_batch(Range(int(rows[0]), int(rows[-1]) + 1), Range(lo, hi))
         select = rows - rows[0]
         contiguous = len(rows) == rows[-1] - rows[0] + 1
         traces = block.traces if contiguous else block.traces[select]
 
-        out = np.empty((len(rows), b - a), dtype=traces.dtype)
+        dtype = np.result_type(traces.dtype, np.float32) if self.alignment.fractional else traces.dtype
+        out = np.empty((len(rows), b - a), dtype=dtype)
         zero = self.alignment.pad_mode == "zero"
         for i, shift in enumerate(shifts):
-            _shifted_window(traces[i], out[i], a + int(shift), lo, n_samples, zero)
+            shifted_window(traces[i], lo, a + shift, b - a, n_samples, zero, out=out[i])
 
         metadata = {
             name: (values if contiguous else np.asarray(values)[select])
@@ -276,19 +290,14 @@ class ResyncedReader(ProjectFileReader):
         self.close()
 
 
-def _shifted_window(row, out, first, lo, n_samples, zero_fill) -> None:
-    """``out[k] = trace[first + k]``; ``row`` holds trace samples from ``lo``.
-    Positions before the trace take its first sample (or 0), positions after
-    it its last sample (or 0), matching ``shift_trace``."""
-    width = len(out)
-    head = min(max(0, -first), width)  # before sample 0
-    tail_start = max(head, min(width, n_samples - first))  # from sample n_samples on
-    if tail_start > head:
-        out[head:tail_start] = row[first + head - lo : first + tail_start - lo]
-    if head:
-        out[:head] = 0 if zero_fill else row[0 - lo]
-    if tail_start < width:
-        out[tail_start:] = 0 if zero_fill else row[n_samples - 1 - lo]
+def open_for_export(path: str | Path):
+    """Open a trace or alignment file for copying its traces: as stored (raw
+    ADC codes stay raw), unless sub-sample shifts make them floats (volts)."""
+    reader = open_project_file(path, as_volts=False)
+    if getattr(reader, "alignment", None) is not None and reader.alignment.fractional:
+        reader.close()
+        reader = open_project_file(path, as_volts=True)
+    return reader
 
 
 def open_project_file(path: str | Path, as_volts: bool = True):

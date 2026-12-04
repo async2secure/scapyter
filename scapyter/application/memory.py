@@ -43,6 +43,12 @@ def estimate_filter(sample_count: int, batch_size: int) -> MemoryEstimate:
     return MemoryEstimate(0, _batch_bytes(batch_size, sample_count))
 
 
+def estimate_elastic(sample_count: int, band: int, batch_size: int, threads: int) -> MemoryEstimate:
+    # per trace being warped: one byte per DTW cell for the backtrack
+    working = min(batch_size, threads) * sample_count * (2 * band + 1)
+    return MemoryEstimate(0, _batch_bytes(batch_size, sample_count) + working)
+
+
 def estimate_cpa(
     byte_count: int, guess_count: int, sample_count: int, batch_size: int, functions_per_byte: int = 1
 ) -> MemoryEstimate:

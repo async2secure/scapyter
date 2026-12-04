@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import h5py
+import numba
 import numpy as np
 
 from scapyter.application.analysis.correlation.chosen_analysis.chosen_analysis_service import (
@@ -27,6 +28,7 @@ from scapyter.application.config import (
     ChosenConfig,
     ChosenGroup,
     CpaConfig,
+    ElasticConfig,
     FilterConfig,
     ResyncConfig,
     SnrConfig,
@@ -37,6 +39,7 @@ from scapyter.application.metadata_inspection import check_known_data
 from scapyter.application.memory import (
     MemoryEstimate,
     estimate_cpa,
+    estimate_elastic,
     estimate_filter,
     estimate_resync,
     estimate_snr,
@@ -63,8 +66,14 @@ from scapyter.domain.signal_processing.filters import (
     SpectrumAccumulator,
     spectrogram,
 )
+from scapyter.domain.signal_processing.resync.elastic import (
+    ElasticAligner,
+    ElasticResult,
+    refine_elastic_reference,
+)
 from scapyter.domain.signal_processing.resync.normalized_cross_correlation import (
     NCCResyncProcessor,
+    refine_reference,
 )
 from scapyter.domain.tvla.value_objects import TvlaResult
 from scapyter.domain.value_object import (
@@ -82,6 +91,7 @@ from scapyter.infrastructure.h5.resync_alignment import (
     ResyncedReader,
     fingerprint,
     is_resync_file,
+    open_for_export,
     open_project_file,
 )
 from scapyter.infrastructure.h5.writers.h5_project_file_writer import H5ProjectFileWriter
@@ -423,7 +433,7 @@ RESYNC_GROUP = "resync"  # per-trace shifts/scores stored in an aligned copy
 class ResyncReport:
     config: ResyncConfig
     trace_range: Range
-    shifts: np.ndarray  # per processed trace, samples moved left
+    shifts: np.ndarray  # per processed trace, samples moved left (float if subsample)
     scores: np.ndarray  # per processed trace, NCC of the best match
     kept: np.ndarray  # bool per processed trace
     output_path: str
@@ -451,17 +461,44 @@ def _check_resync_input(config: ResyncConfig) -> None:
         )
 
 
-def resync_processor(config: ResyncConfig, reader) -> NCCResyncProcessor:
-    """The NCC processor for ``config``; reads only the reference window."""
+# the refined reference is built from at most this many values (traces x samples)
+REFINE_MAX_VALUES = 20_000_000
+
+
+def resync_reference(config: ResyncConfig, reader) -> np.ndarray:
+    """The reference window: the reference trace's samples, or their
+    refinement (see ``ResyncConfig.refine_iterations``). Reads only the
+    reference window, and the search range of the refining traces."""
     config.check_fits(reader.trace_count, reader.sample_count)
     window = config.reference_window
-    reference = reader.get_single_batch(config.reference_trace, sample_range=window).traces[0]
+    reference = np.asarray(
+        reader.get_single_batch(config.reference_trace, sample_range=window).traces[0]
+    )
+    if not config.refine_iterations:
+        return reference
+    trace_range = config.resolve_ranges(reader.trace_count, reader.sample_count).trace_range
+    search = config.search_range(reader.sample_count)
+    count = min(config.refine_traces, trace_range.count, max(2, REFINE_MAX_VALUES // search.count))
+    traces = reader.get_batch(
+        Range(trace_range.start, trace_range.start + count), sample_range=search
+    ).traces
+    return refine_reference(
+        reference, window, search, traces,
+        iterations=config.refine_iterations,
+        subsample=config.subsample,
+        min_score=config.min_score,
+    )
+
+
+def resync_processor(config: ResyncConfig, reader) -> NCCResyncProcessor:
+    """The NCC processor for ``config``."""
     return NCCResyncProcessor(
-        reference_trace=reference,
-        reference_range=window,
+        reference_trace=resync_reference(config, reader),
+        reference_range=config.reference_window,
         search_range=config.search_range(reader.sample_count),
         pad_mode=config.pad_mode,
         reference_is_window=True,
+        subsample=config.subsample,
     )
 
 
@@ -578,8 +615,9 @@ def run_resync(
                 on_progress(3 * total + 7 * done, 10 * total)
 
         alignment, report = compute_alignment(config, align_progress if on_progress else None)
-        # raw files stay raw: shifting doesn't change values
-        source = H5ProjectFileReader(config.file_path, as_volts=False)
+        # raw files stay raw: whole-sample shifts don't change values (sub-
+        # sample shifts interpolate, so those traces are written as volts)
+        source = H5ProjectFileReader(config.file_path, as_volts=alignment.fractional)
         with ResyncedReader(alignment, source, config.file_path) as reader:
             export_aligned(
                 reader,
@@ -810,6 +848,139 @@ def trace_spectrogram(
 
 
 # ---------------------------------------------------------------------- #
+# Elastic alignment (DTW)
+# ---------------------------------------------------------------------- #
+ELASTIC_ATTR = "scapyter_elastic"  # the ElasticConfig JSON, on an aligned file
+ELASTIC_GROUP = "elastic"  # per-trace path statistics in the aligned file
+
+
+@dataclass(frozen=True)
+class ElasticReport:
+    config: ElasticConfig
+    trace_range: Range
+    sample_range: Range
+    cost: np.ndarray  # per trace, mean squared difference along the path
+    deviation: np.ndarray  # per trace, mean samples moved
+    max_deviation: np.ndarray  # per trace, most samples moved
+    output_path: str
+
+    @property
+    def trace_count(self) -> int:
+        return self.trace_range.count
+
+    @property
+    def at_band(self) -> int:
+        """Traces whose path reached the edge of the band (may need a wider one)."""
+        return int(np.sum(self.max_deviation >= self.config.band))
+
+
+def elastic_aligner(config: ElasticConfig, reader) -> ElasticAligner:
+    """The aligner for ``config``, with its reference refined if asked."""
+    config.check_fits(reader.trace_count, reader.sample_count)
+    ranges = config.resolve_ranges(reader.trace_count, reader.sample_count)
+    region = ranges.sample_range
+    reference = np.asarray(
+        reader.get_single_batch(config.reference_trace, sample_range=region).traces[0]
+    )
+    if config.refine_iterations:
+        trace_range = ranges.trace_range
+        count = min(config.refine_traces, trace_range.count, max(2, REFINE_MAX_VALUES // region.count))
+        traces = reader.get_batch(
+            Range(trace_range.start, trace_range.start + count), sample_range=region
+        ).traces
+        reference = refine_elastic_reference(
+            reference, traces, config.band, config.smooth, config.penalty,
+            config.refine_iterations,
+        )
+    return ElasticAligner(reference, config.band, config.smooth, config.penalty)
+
+
+def run_elastic(
+    config: ElasticConfig,
+    on_progress: ProgressCallback | None = None,
+) -> ElasticReport:
+    """Warp every trace's region onto the reference and write the result to
+    a new trace file (float32 volts, metadata, sample period, and per-trace
+    path statistics in the ``elastic`` group)."""
+    output = Path(config.resolved_output_path)
+    with open_project_file(config.file_path) as reader:
+        _check_new_output(output, reader, config.file_path)
+        ranges = config.resolve_ranges(reader.trace_count, reader.sample_count)
+        trace_range, region = ranges.trace_range, ranges.sample_range
+        aligner = elastic_aligner(config, reader)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        partial = output.with_name(output.name + ".part")
+        partial.unlink(missing_ok=True)
+        costs, deviations, maxima = [], [], []
+        try:
+            writer = H5ProjectFileWriter(
+                file_path=str(partial),
+                total_traces=trace_range.count,
+                horiz_interval=reader.horiz_interval,
+            )
+            _, batches = get_progress_batch(
+                batch_size=config.batch_size,
+                progress_steps=trace_range.count,
+                trace_range=trace_range,
+            )
+            for batch_range in track(batches, desc="Elastic", on_progress=on_progress):
+                batch = reader.get_batch(batch_range, sample_range=region)
+                result = aligner.align(batch.traces)
+                writer.save_batch(Batch(batch.indices, result.warped.astype(np.float32), batch.metadata))
+                costs.append(result.cost)
+                deviations.append(result.deviation)
+                maxima.append(result.max_deviation)
+            cost, deviation, max_deviation = (np.concatenate(v) for v in (costs, deviations, maxima))
+            with h5py.File(partial, "a") as hf:
+                hf.attrs[ELASTIC_ATTR] = config.to_json()
+                group = hf.create_group(ELASTIC_GROUP)
+                group.create_dataset("reference", data=aligner.reference)
+                group.create_dataset("cost", data=cost)
+                group.create_dataset("deviation", data=deviation)
+                group.create_dataset("max_deviation", data=max_deviation)
+            os.replace(partial, output)
+        finally:
+            partial.unlink(missing_ok=True)
+    return ElasticReport(
+        config=config,
+        trace_range=trace_range,
+        sample_range=region,
+        cost=cost,
+        deviation=deviation,
+        max_deviation=max_deviation,
+        output_path=str(output),
+    )
+
+
+@dataclass(frozen=True)
+class ElasticPreview:
+    indices: list[int]
+    sample_start: int
+    before: np.ndarray
+    after: ElasticResult
+    reference: np.ndarray
+
+
+def preview_elastic(config: ElasticConfig, first: int, count: int) -> ElasticPreview:
+    """Warp ``count`` traces from ``first`` in memory (nothing is written)."""
+    with open_project_file(config.file_path) as reader:
+        aligner = elastic_aligner(config, reader)
+        region = config.resolve_ranges(reader.trace_count, reader.sample_count).sample_range
+        count = max(1, min(count, PREVIEW_MAX_VALUES // max(region.count, 1)))
+        last = min(first + count, reader.trace_count)
+        if first >= last:
+            raise ValueError(f"First trace must be below {reader.trace_count}.")
+        traces = np.asarray(reader.get_batch(Range(first, last), sample_range=region).traces)
+    return ElasticPreview(
+        indices=list(range(first, last)),
+        sample_start=region.start,
+        before=traces,
+        after=aligner.align(traces),
+        reference=aligner.reference,
+    )
+
+
+# ---------------------------------------------------------------------- #
 # Memory planning
 # ---------------------------------------------------------------------- #
 def estimate_memory(config: AnalysisConfig, trace_count: int, sample_count: int) -> MemoryEstimate:
@@ -823,6 +994,9 @@ def estimate_memory(config: AnalysisConfig, trace_count: int, sample_count: int)
         traces = config.resolve_ranges(trace_count, sample_count).trace_range.count
         return estimate_resync(traces, sample_count, config.batch_size)
     samples = config.resolve_ranges(trace_count, sample_count).sample_count
+    if isinstance(config, ElasticConfig):
+        threads = numba.get_num_threads()
+        return estimate_elastic(samples, config.band, config.batch_size, threads)
     if isinstance(config, FilterConfig):
         return estimate_filter(samples, config.batch_size)
     if isinstance(config, TvlaConfig):

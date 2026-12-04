@@ -14,6 +14,7 @@ from scapyter.application.config import (
     AnalysisConfig,
     ChosenConfig,
     CpaConfig,
+    ElasticConfig,
     FilterConfig,
     ResyncConfig,
     SnrConfig,
@@ -352,6 +353,25 @@ def chosen_notebook(config: ChosenConfig) -> nbformat.NotebookNode:
     return new_notebook(cells=cells, metadata=_kernel_metadata())
 
 
+def _refine_lines(config: ResyncConfig) -> list[str]:
+    if not config.refine_iterations:
+        return []
+    return [
+        "",
+        "# refine the reference: the mean of many aligned windows has less noise",
+        "# than one trace (the GUI caps the traces read at 20M values)",
+        f"refine_count = min({config.refine_traces}, trace_range.count, max(2, 20_000_000 // search_range.count))",
+        "refine_traces = reader.get_batch(",
+        "    Range(trace_range.start, trace_range.start + refine_count), sample_range=search_range",
+        ").traces",
+        "reference = refine_reference(",
+        "    reference, reference_window, search_range, refine_traces,",
+        f"    iterations={config.refine_iterations}, subsample={config.subsample!r}, min_score=min_score,",
+        ")",
+        "",
+    ]
+
+
 def resync_notebook(config: ResyncConfig) -> nbformat.NotebookNode:
     window = config.reference_window
     copy = config.output_mode == "copy"
@@ -367,10 +387,15 @@ def resync_notebook(config: ResyncConfig) -> nbformat.NotebookNode:
         ")",
     ]
     if copy:
+        raw_note = (
+            "sub-sample shifts interpolate, so traces are written as volts"
+            if config.subsample
+            else "raw files stay raw"
+        )
         write_lines += [
             "",
-            "# write the aligned traces to a new trace file (raw files stay raw)",
-            "aligned = ResyncedReader(alignment, H5ProjectFileReader(trace_file, as_volts=False))",
+            f"# write the aligned traces to a new trace file ({raw_note})",
+            f"aligned = ResyncedReader(alignment, H5ProjectFileReader(trace_file, as_volts={config.subsample!r}))",
             f"export_aligned(aligned, output_path, batch_size={config.batch_size})",
             'print(f"wrote {alignment.trace_count} aligned traces to {output_path}")',
         ]
@@ -391,7 +416,10 @@ def resync_notebook(config: ResyncConfig) -> nbformat.NotebookNode:
                     "import numpy as np",
                     "",
                     *(["from scapyter.application.analysis_runner import export_aligned"] if copy else []),
-                    "from scapyter.domain.signal_processing.resync.normalized_cross_correlation import NCCResyncProcessor",
+                    "from scapyter.domain.signal_processing.resync.normalized_cross_correlation import (",
+                    "    NCCResyncProcessor,",
+                    "    refine_reference,",
+                    ")",
                     "from scapyter.domain.value_object import Range",
                     "from scapyter.infrastructure.h5.readers.h5_project_file_reader import H5ProjectFileReader",
                     "from scapyter.infrastructure.h5.resync_alignment import (",
@@ -420,12 +448,15 @@ def resync_notebook(config: ResyncConfig) -> nbformat.NotebookNode:
                     "    max(0, reference_window.start - max_shift),",
                     "    min(reader.sample_count, reference_window.end + max_shift),",
                     ")",
+                    f"reference = reader.get_single_batch({config.reference_trace}, sample_range=reference_window).traces[0]",
+                    *_refine_lines(config),
                     "processor = NCCResyncProcessor(",
-                    f"    reference_trace=reader.get_single_batch({config.reference_trace}, sample_range=reference_window).traces[0],",
+                    "    reference_trace=reference,",
                     "    reference_range=reference_window,",
                     "    search_range=search_range,",
                     f"    pad_mode={config.pad_mode!r},",
                     "    reference_is_window=True,  # only the window was read",
+                    f"    subsample={config.subsample!r},  # fractional shifts from a parabolic peak fit",
                     ")",
                     "",
                     "# only the search range of each trace is needed to find its shift",
@@ -438,7 +469,7 @@ def resync_notebook(config: ResyncConfig) -> nbformat.NotebookNode:
                     "    scores.append(batch_scores)",
                     "shifts, scores = np.concatenate(shifts), np.concatenate(scores)",
                     "keep = np.ones(len(shifts), bool) if min_score is None else scores >= min_score",
-                    'print(f"shift {shifts.min():+d} .. {shifts.max():+d}, correlation {scores.min():.2f} .. {scores.max():.2f}")',
+                    'print(f"shift {shifts.min():+g} .. {shifts.max():+g}, correlation {scores.min():.2f} .. {scores.max():.2f}")',
                     'print(f"keeping {keep.sum()} of {len(keep)} traces")',
                 ]
             )
@@ -651,6 +682,112 @@ def filter_notebook(config: FilterConfig) -> nbformat.NotebookNode:
     return new_notebook(cells=cells, metadata=_kernel_metadata())
 
 
+def elastic_notebook(config: ElasticConfig) -> nbformat.NotebookNode:
+    refine = []
+    if config.refine_iterations:
+        refine = [
+            "",
+            "# refine: the mean of many warped traces has less noise than one trace",
+            "# (the GUI caps the traces read at 20M values)",
+            f"refine_count = min({config.refine_traces}, trace_range.count, max(2, 20_000_000 // region.count))",
+            "refine_traces = reader.get_batch(",
+            "    Range(trace_range.start, trace_range.start + refine_count), sample_range=region",
+            ").traces",
+            "reference = refine_elastic_reference(",
+            f"    reference, refine_traces, band, smooth, penalty, iterations={config.refine_iterations}",
+            ")",
+        ]
+    cells = [
+        new_markdown_cell(
+            _config_markdown("Elastic alignment (dynamic time warping)", config)
+            + "\n\nEvery trace's region is warped onto the reference: each reference "
+            "sample takes the mean of the trace samples DTW matched to it, moving no "
+            "point more than `band` samples."
+        ),
+        new_code_cell(
+            _setup_cell(
+                config,
+                [
+                    "import os",
+                    "from pathlib import Path",
+                    "",
+                    "import numpy as np",
+                    "",
+                    "from scapyter.domain.progress_range.progress_range import get_progress_batch",
+                    "from scapyter.domain.signal_processing.resync.elastic import (",
+                    "    ElasticAligner,",
+                    "    refine_elastic_reference,",
+                    ")",
+                    "from scapyter.domain.value_object import Batch",
+                    "from scapyter.infrastructure.h5.writers.h5_project_file_writer import H5ProjectFileWriter",
+                ],
+            )
+        ),
+        new_code_cell(
+            "\n".join(
+                [
+                    "trace_range = range_parameters.trace_range",
+                    "region = range_parameters.sample_range  # the samples to align",
+                    f"band = {config.band}  # the most samples any point may move",
+                    f"smooth = {config.smooth}  # moving average used only to find the paths",
+                    f"penalty = {config.penalty!r}  # cost of each non-diagonal step",
+                    "",
+                    f"reference = reader.get_single_batch({config.reference_trace}, sample_range=region).traces[0]",
+                    *refine,
+                    "aligner = ElasticAligner(reference, band, smooth, penalty)",
+                ]
+            )
+        ),
+        new_code_cell(
+            "\n".join(
+                [
+                    f"output_path = Path({config.resolved_output_path!r})",
+                    'partial = output_path.with_name(output_path.name + ".part")',
+                    "partial.unlink(missing_ok=True)",
+                    "writer = H5ProjectFileWriter(",
+                    "    file_path=str(partial),",
+                    "    total_traces=trace_range.count,",
+                    "    horiz_interval=reader.horiz_interval,",
+                    ")",
+                    "_, batches = get_progress_batch(",
+                    f"    batch_size={config.batch_size},",
+                    "    progress_steps=trace_range.count,",
+                    "    trace_range=trace_range,",
+                    ")",
+                    "costs, deviations, max_deviations = [], [], []",
+                    "for batch_range in batches:",
+                    "    batch = reader.get_batch(batch_range, sample_range=region)",
+                    "    result = aligner.align(batch.traces)",
+                    "    writer.save_batch(Batch(batch.indices, result.warped.astype(np.float32), batch.metadata))",
+                    "    costs.append(result.cost)",
+                    "    deviations.append(result.deviation)",
+                    "    max_deviations.append(result.max_deviation)",
+                    "os.replace(partial, output_path)",
+                    "cost, deviation, max_deviation = (np.concatenate(v) for v in (costs, deviations, max_deviations))",
+                    'print(f"wrote {trace_range.count} warped traces to {output_path}")',
+                    'print(f"mean move {deviation.mean():.2f} samples; {np.sum(max_deviation >= band)} traces reached the band")',
+                ]
+            )
+        ),
+        _plot_cell(
+            "\n".join(
+                [
+                    "%matplotlib inline",
+                    "import matplotlib.pyplot as plt",
+                    "",
+                    "fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 3))",
+                    "ax1.hist(deviation, bins=50)",
+                    'ax1.set(title="Mean samples moved per trace", xlabel="samples")',
+                    "ax2.hist(cost, bins=50)",
+                    'ax2.set(title="Path cost per trace (lower = better match)", xlabel="cost")',
+                    "plt.show()",
+                ]
+            )
+        ),
+    ]
+    return new_notebook(cells=cells, metadata=_kernel_metadata())
+
+
 def config_to_notebook(config: AnalysisConfig) -> nbformat.NotebookNode:
     if isinstance(config, TvlaConfig):
         return tvla_notebook(config)
@@ -664,6 +801,8 @@ def config_to_notebook(config: AnalysisConfig) -> nbformat.NotebookNode:
         return snr_notebook(config)
     if isinstance(config, FilterConfig):
         return filter_notebook(config)
+    if isinstance(config, ElasticConfig):
+        return elastic_notebook(config)
     raise TypeError(f"No notebook export for {type(config).__name__}")
 
 

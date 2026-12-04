@@ -1,6 +1,7 @@
 import numpy as np
 from scipy.signal import fftconvolve
 
+from scapyter.domain.signal_processing.resync.shift import shift_trace, shifted_window
 from scapyter.domain.signal_processing.trace_processor import TraceProcessor
 from scapyter.domain.value_object import Batch, Range
 
@@ -19,6 +20,10 @@ class NCCResyncProcessor(TraceProcessor):
 
     The search is done for a whole batch at once with FFTs, so it is cheap
     even for wide search ranges.
+
+    With ``subsample=True`` the peak is located between samples by fitting
+    a parabola through the best position and its neighbours, and shifts are
+    fractional (traces are then interpolated when shifted).
     """
 
     def __init__(
@@ -28,6 +33,7 @@ class NCCResyncProcessor(TraceProcessor):
         search_range: Range,
         pad_mode: str = "edge",
         reference_is_window: bool = False,
+        subsample: bool = False,
     ):
         """``reference_trace`` is a whole trace, or with
         ``reference_is_window=True`` just its ``reference_range`` samples
@@ -48,6 +54,7 @@ class NCCResyncProcessor(TraceProcessor):
         self.reference_range = reference_range
         self.search_range = search_range
         self.pad_mode = pad_mode
+        self.subsample = subsample
 
         reference = np.asarray(
             reference_trace
@@ -71,6 +78,7 @@ class NCCResyncProcessor(TraceProcessor):
 
         A positive shift means the feature appears later in the trace than in
         the reference, so the trace is moved left by that many samples.
+        Shifts are int64, or float64 with ``subsample``.
         """
         traces = np.atleast_2d(traces)
         if self.search_range.end > traces.shape[1]:
@@ -111,9 +119,12 @@ class NCCResyncProcessor(TraceProcessor):
             ncc = np.where(std > floor, corr / (std * n), 0.0)
 
         best = np.argmax(ncc, axis=1)
-        scores = ncc[np.arange(len(best)), best]
+        rows = np.arange(len(best))
+        scores = ncc[rows, best]
         shifts = self.search_range.start + best - self.reference_range.start
-        return shifts.astype(np.int64), scores
+        if not self.subsample:
+            return shifts.astype(np.int64), scores
+        return shifts + _parabolic_offset(ncc, best), scores
 
     @property
     def max_shift(self) -> tuple[int, int]:
@@ -125,7 +136,7 @@ class NCCResyncProcessor(TraceProcessor):
 
     def shift_traces(self, traces: np.ndarray, shifts: np.ndarray) -> np.ndarray:
         return np.stack(
-            [shift_trace(t, int(s), self.pad_mode) for t, s in zip(traces, shifts)]
+            [shift_trace(t, s, self.pad_mode) for t, s in zip(traces, shifts)]
         ) if len(traces) else traces.copy()
 
     # -- TraceProcessor -------------------------------------------------- #
@@ -146,21 +157,55 @@ class NCCResyncProcessor(TraceProcessor):
         return shift_trace(trace, shift, self.pad_mode)
 
 
-def shift_trace(trace: np.ndarray, shift: int, pad_mode: str = "edge") -> np.ndarray:
-    """Move ``trace`` left by ``shift`` samples (right if negative), no wraparound."""
-    out = np.empty_like(trace)
-    n = len(trace)
-    if shift == 0:
-        out[:] = trace
-        return out
-    if abs(shift) >= n:
-        out[:] = (trace[-1] if shift > 0 else trace[0]) if pad_mode == "edge" else 0
-        return out
-    if shift > 0:
-        out[:-shift] = trace[shift:]
-        out[-shift:] = trace[-1] if pad_mode == "edge" else 0
-    else:
-        shift = -shift
-        out[shift:] = trace[:-shift]
-        out[:shift] = trace[0] if pad_mode == "edge" else 0
-    return out
+def _parabolic_offset(scores: np.ndarray, best: np.ndarray) -> np.ndarray:
+    """Offset (-0.5..0.5) of each row's true peak from ``best``, from a
+    parabola through the best score and its two neighbours (0 at the edges
+    of the search, or where the scores are flat)."""
+    rows = np.arange(len(best))
+    inside = (best > 0) & (best < scores.shape[1] - 1)
+    left = scores[rows, np.maximum(best - 1, 0)]
+    centre = scores[rows, best]
+    right = scores[rows, np.minimum(best + 1, scores.shape[1] - 1)]
+    curvature = left - 2 * centre + right
+    with np.errstate(divide="ignore", invalid="ignore"):
+        offset = np.where(inside & (curvature < 0), 0.5 * (left - right) / curvature, 0.0)
+    return np.clip(offset, -0.5, 0.5)
+
+
+def refine_reference(
+    reference: np.ndarray,
+    reference_range: Range,
+    search_range: Range,
+    search_traces: np.ndarray,
+    iterations: int = 1,
+    subsample: bool = False,
+    min_score: float | None = None,
+) -> np.ndarray:
+    """A less noisy reference window: align ``search_traces`` (traces cut to
+    ``search_range``) to ``reference`` (the window's samples), average their
+    aligned windows, and repeat ``iterations`` times.
+
+    A single trace's window carries that trace's noise, which limits how
+    well others can match it; the mean of many aligned windows keeps only
+    the shared feature. Traces matching below ``min_score`` are left out of
+    the mean (all are used if none pass).
+    """
+    search_traces = np.atleast_2d(np.asarray(search_traces, dtype=np.float64))
+    reference = np.asarray(reference, dtype=np.float64)
+    offset = reference_range.start - search_range.start
+    width = reference_range.count
+    for _ in range(iterations):
+        processor = NCCResyncProcessor(
+            reference, reference_range, search_range,
+            reference_is_window=True, subsample=subsample,
+        )
+        shifts, scores = processor.align_window(search_traces)
+        keep = np.ones(len(scores), bool) if min_score is None else scores >= min_score
+        if not keep.any():
+            keep[:] = True
+        windows = np.empty((int(keep.sum()), width))
+        for out, row, shift in zip(windows, search_traces[keep], shifts[keep]):
+            shifted_window(row, 0, offset + shift, width, row.shape[0], out=out)
+        reference = windows.mean(axis=0)
+    return reference
+
