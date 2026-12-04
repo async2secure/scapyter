@@ -14,6 +14,7 @@ from scapyter.application.config import (
     AnalysisConfig,
     ChosenConfig,
     CpaConfig,
+    FilterConfig,
     ResyncConfig,
     SnrConfig,
     TvlaConfig,
@@ -548,6 +549,108 @@ def snr_notebook(config: SnrConfig) -> nbformat.NotebookNode:
     return new_notebook(cells=cells, metadata=_kernel_metadata())
 
 
+def filter_notebook(config: FilterConfig) -> nbformat.NotebookNode:
+    spec = config.filter_spec
+    unit = "Hz" if config.sample_rate != 1.0 else "cycles/sample"
+    cells = [
+        new_markdown_cell(
+            _config_markdown(f"Filter traces ({spec.describe()})", config)
+            + f"\n\nFrequencies are in {unit}. Every trace is filtered on its own and "
+            "written, with its metadata, to a new trace file."
+        ),
+        new_code_cell(
+            _setup_cell(
+                config,
+                [
+                    "import os",
+                    "from pathlib import Path",
+                    "",
+                    "import numpy as np",
+                    "",
+                    "from scapyter.domain.progress_range.progress_range import get_progress_batch",
+                    "from scapyter.domain.signal_processing.filters import FilterSpec, power_spectrum, to_db",
+                    "from scapyter.domain.value_object import Batch",
+                    "from scapyter.infrastructure.h5.writers.h5_project_file_writer import H5ProjectFileWriter",
+                ],
+            )
+        ),
+        new_code_cell(
+            "\n".join(
+                [
+                    "spec = FilterSpec(",
+                    f"    kind={config.kind!r},",
+                    f"    design={config.design!r},",
+                    f"    order={config.order!r},",
+                    f"    cutoff={config.cutoff!r},",
+                    f"    cutoff_high={config.cutoff_high!r},",
+                    f"    sample_rate={config.sample_rate!r},",
+                    f"    ripple_db={config.ripple_db!r},",
+                    f"    attenuation_db={config.attenuation_db!r},",
+                    f"    notch_q={config.notch_q!r},",
+                    f"    zero_phase={config.zero_phase!r},",
+                    ")",
+                    "print(spec.describe())",
+                ]
+            )
+        ),
+        new_code_cell(
+            "\n".join(
+                [
+                    f"output_path = Path({config.resolved_output_path!r})",
+                    'partial = output_path.with_name(output_path.name + ".part")',
+                    "partial.unlink(missing_ok=True)",
+                    "",
+                    "trace_range = range_parameters.trace_range",
+                    "sample_range = range_parameters.sample_range",
+                    "writer = H5ProjectFileWriter(",
+                    "    file_path=str(partial),",
+                    "    total_traces=trace_range.count,",
+                    "    horiz_interval=reader.horiz_interval,",
+                    ")",
+                    "_, batches = get_progress_batch(",
+                    f"    batch_size={config.batch_size},",
+                    "    progress_steps=trace_range.count,",
+                    "    trace_range=trace_range,",
+                    ")",
+                    "for batch_range in batches:",
+                    "    batch = reader.get_batch(batch_range, sample_range=sample_range)",
+                    "    filtered = spec.apply(batch.traces).astype(np.float32)",
+                    "    writer.save_batch(Batch(batch.indices, filtered, batch.metadata))",
+                    "os.replace(partial, output_path)",
+                    'print(f"wrote {trace_range.count} filtered traces to {output_path}")',
+                ]
+            )
+        ),
+        _plot_cell(
+            "\n".join(
+                [
+                    "%matplotlib inline",
+                    "import matplotlib.pyplot as plt",
+                    "",
+                    "# mean spectrum of the first traces, before and after, and the filter's response",
+                    "first = reader.get_batch(",
+                    "    Range(trace_range.start, min(trace_range.end, trace_range.start + 100)),",
+                    "    sample_range=sample_range,",
+                    ").traces",
+                    "freqs, before = power_spectrum(first, spec.sample_rate)",
+                    "_, after = power_spectrum(spec.apply(first), spec.sample_rate)",
+                    "fig, (top, bottom) = plt.subplots(2, 1, figsize=(12, 6), sharex=True)",
+                    "top.plot(freqs, to_db(before.mean(axis=0)), lw=0.8, label='before')",
+                    "top.plot(freqs, to_db(after.mean(axis=0)), lw=0.8, label='after')",
+                    "top.set_ylabel('Power (dB)')",
+                    "top.legend()",
+                    "bottom.plot(freqs[1:], 20 * np.log10(np.maximum(spec.response(freqs[1:]), 1e-12)))",
+                    "bottom.set_ylim(-100, 5)",
+                    "bottom.set_ylabel('Filter gain (dB)')",
+                    f"bottom.set_xlabel({'Frequency (Hz)' if unit == 'Hz' else 'Frequency (cycles/sample)'!r})",
+                    "plt.show()",
+                ]
+            )
+        ),
+    ]
+    return new_notebook(cells=cells, metadata=_kernel_metadata())
+
+
 def config_to_notebook(config: AnalysisConfig) -> nbformat.NotebookNode:
     if isinstance(config, TvlaConfig):
         return tvla_notebook(config)
@@ -559,6 +662,8 @@ def config_to_notebook(config: AnalysisConfig) -> nbformat.NotebookNode:
         return resync_notebook(config)
     if isinstance(config, SnrConfig):
         return snr_notebook(config)
+    if isinstance(config, FilterConfig):
+        return filter_notebook(config)
     raise TypeError(f"No notebook export for {type(config).__name__}")
 
 

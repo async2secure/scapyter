@@ -15,12 +15,15 @@ from bokeh.models import (
     BasicTickFormatter,
     BoxAnnotation,
     BoxSelectTool,
+    ColorBar,
     ColumnDataSource,
     HoverTool,
+    LinearAxis,
+    LinearColorMapper,
     Range1d,
     Span,
 )
-from bokeh.palettes import Category10_10
+from bokeh.palettes import Category10_10, Viridis256
 from bokeh.plotting import figure
 
 DEFAULT_MAX_POINTS = 2000
@@ -639,4 +642,161 @@ def histogram_figure(
     )
     if marker is not None:
         fig.add_layout(Span(location=marker, dimension="height", line_color="red", line_dash="dashed"))
+    return fig
+
+
+# ---------------------------------------------------------------------- #
+# Frequency domain
+# ---------------------------------------------------------------------- #
+def frequency_unit(sample_rate: float | None) -> tuple[float, str]:
+    """(Hz per unit, unit name) for showing frequencies: MHz when the sample
+    rate is known, cycles/sample when it is not (None or 1)."""
+    if not sample_rate or sample_rate == 1.0:
+        return 1.0, "cycles/sample"
+    return 1e6, "MHz"
+
+
+class FrequencyLines:
+    """Lines over evenly spaced frequencies, re-decimated (min/max) to the
+    visible band on zoom, like ``ZoomableLines`` does for samples."""
+
+    def __init__(self, fig, ys: np.ndarray, step: float, *, colors, labels, widths=1.2,
+                 max_points: int = DEFAULT_MAX_POINTS):
+        self.ys = np.atleast_2d(ys)
+        self.step = float(step)  # frequency between bins, in display units
+        self.max_points = max_points
+        n = len(self.ys)
+        self._style = {
+            "color": list(colors),
+            "label": list(labels),
+            "width": [widths] * n if np.isscalar(widths) else list(widths),
+        }
+        self.source = ColumnDataSource(self._window_data(0, self.ys.shape[1] * self.step))
+        self.renderer = fig.multi_line(
+            "xs", "ys", source=self.source, line_color="color", line_width="width"
+        )
+        fig.on_event(RangesUpdate, lambda event: self.refresh(event.x0, event.x1))
+
+    def _window_data(self, f0: float, f1: float) -> dict:
+        start = max(0, int(np.floor(f0 / self.step)))
+        end = min(self.ys.shape[1], int(np.ceil(f1 / self.step)) + 1)
+        x, y = minmax_decimate(self.ys, start, end, self.max_points)
+        return {"xs": [x * self.step] * len(y), "ys": list(y), **self._style}
+
+    def refresh(self, f0: float | None, f1: float | None) -> None:
+        if f0 is None or f1 is None:
+            return
+        self.source.data = self._window_data(f0, f1)
+
+
+def spectrum_figure(
+    freqs: np.ndarray,
+    spectra: dict[str, np.ndarray],
+    *,
+    sample_rate: float | None = None,
+    response=None,
+    edges: Sequence[float] = (),
+    title: str = "Mean power spectrum",
+    height: int = 380,
+):
+    """Power (dB) vs frequency for each named spectrum.
+
+    ``freqs`` are in Hz (or cycles/sample) and evenly spaced from 0.
+    ``response(f)`` gives the filter's magnitude at Hz ``f``; it is drawn as
+    gain in dB on a right-hand axis. ``edges`` are cutoffs to mark (Hz).
+    """
+    scale, unit = frequency_unit(sample_rate)
+    freqs = np.asarray(freqs, dtype=np.float64)
+    names = list(spectra)
+    ys = np.asarray([spectra[name] for name in names], dtype=np.float64)
+    finite = ys[np.isfinite(ys)]
+    lo, hi = (float(finite.min()), float(finite.max())) if finite.size else (-1.0, 1.0)
+    # the lowest values are often deep filter stops: don't let them squash the plot
+    lo = max(lo, hi - 120.0)
+    pad = max((hi - lo) * 0.05, 1.0)
+    top = float(freqs[-1] / scale) if len(freqs) > 1 else 1.0
+    fig = figure(
+        title=title,
+        height=height,
+        sizing_mode="stretch_width",
+        tools=TOOLS,
+        active_scroll="xwheel_zoom",
+        active_drag="box_zoom",
+        x_range=Range1d(0, top, bounds=(0, top)),
+        y_range=Range1d(lo - pad, hi + pad),
+        x_axis_label=f"Frequency ({unit})",
+        y_axis_label="Power (dB)",
+        output_backend="webgl",
+    )
+    fig.toolbar.logo = None
+    step = float(freqs[1] - freqs[0]) / scale if len(freqs) > 1 else 1.0
+    palette = ["#1f77b4", "#ff7f0e", "#2ca02c", "#9467bd"]
+    lines = FrequencyLines(
+        fig, ys, step, colors=[palette[i % len(palette)] for i in range(len(names))], labels=names
+    )
+    fig.add_tools(
+        HoverTool(
+            renderers=[lines.renderer],
+            tooltips=[("", "@label"), ("frequency", "$x{0.[000]} " + unit), ("power", "$y{0.0} dB")],
+            line_policy="nearest",
+        )
+    )
+    if response is not None:
+        f = np.linspace(0, freqs[-1], 2000)[1:]
+        gain = 20 * np.log10(np.maximum(response(f), 1e-6))
+        fig.extra_y_ranges = {"gain": Range1d(-100, 5)}
+        fig.add_layout(LinearAxis(y_range_name="gain", axis_label="Filter gain (dB)"), "right")
+        source = ColumnDataSource({"x": f / scale, "y": gain})
+        fig.line("x", "y", source=source, y_range_name="gain", line_color="#2ca02c",
+                 line_dash="dashed", line_width=1.5, legend_label="filter gain")
+    for edge in edges:
+        fig.add_layout(Span(location=edge / scale, dimension="height", line_color="#d62728",
+                            line_dash="dotted", line_alpha=0.8))
+    # a legend for the spectra (multi_line has no per-line legend)
+    for name, color in zip(names, lines._style["color"]):
+        fig.line([], [], line_color=color, legend_label=name)
+    fig.legend.location = "top_right"
+    fig.legend.click_policy = "hide"
+    return fig, lines
+
+
+def spectrogram_figure(
+    freqs: np.ndarray,
+    samples: np.ndarray,
+    power_db: np.ndarray,
+    *,
+    sample_rate: float | None = None,
+    title: str = "Spectrogram",
+    height: int = 380,
+    max_rows: int = 512,
+):
+    """Power (dB) over time (samples) and frequency, as an image."""
+    scale, unit = frequency_unit(sample_rate)
+    image = np.asarray(power_db, dtype=np.float64)
+    if image.shape[0] > max_rows:  # keep the strongest bin of each group of rows
+        group = int(np.ceil(image.shape[0] / max_rows))
+        rows = image.shape[0] // group * group
+        image = image[:rows].reshape(-1, group, image.shape[1]).max(axis=1)
+        freqs = freqs[:rows:group]
+    x0 = float(samples[0]) if len(samples) else 0.0
+    x1 = float(samples[-1]) if len(samples) > 1 else x0 + 1
+    f1 = float(freqs[-1]) / scale if len(freqs) > 1 else 1.0
+    finite = image[np.isfinite(image)]
+    hi = float(finite.max()) if finite.size else 0.0
+    mapper = LinearColorMapper(palette=Viridis256, low=hi - 80.0, high=hi)
+    fig = figure(
+        title=title,
+        height=height,
+        sizing_mode="stretch_width",
+        tools="xpan,xwheel_zoom,box_zoom,wheel_zoom,pan,reset,save",
+        active_scroll="xwheel_zoom",
+        x_range=Range1d(x0, x1, bounds=(x0, x1)),
+        y_range=Range1d(0, f1, bounds=(0, f1)),
+        x_axis_label="Sample",
+        y_axis_label=f"Frequency ({unit})",
+    )
+    fig.toolbar.logo = None
+    fig.xaxis.formatter = BasicTickFormatter(use_scientific=False)
+    fig.image(image=[image], x=x0, y=0, dw=x1 - x0, dh=f1, color_mapper=mapper)
+    fig.add_layout(ColorBar(color_mapper=mapper, title="dB", width=10), "right")
     return fig

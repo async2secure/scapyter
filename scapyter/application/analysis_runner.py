@@ -27,6 +27,7 @@ from scapyter.application.config import (
     ChosenConfig,
     ChosenGroup,
     CpaConfig,
+    FilterConfig,
     ResyncConfig,
     SnrConfig,
     TvlaConfig,
@@ -36,6 +37,7 @@ from scapyter.application.metadata_inspection import check_known_data
 from scapyter.application.memory import (
     MemoryEstimate,
     estimate_cpa,
+    estimate_filter,
     estimate_resync,
     estimate_snr,
     estimate_tvla,
@@ -56,6 +58,11 @@ from scapyter.domain.analysis.tvla.service import TvlaService
 from scapyter.domain.leakage_model.leakage_model import LeakageModel
 from scapyter.domain.progress import ProgressCallback, track
 from scapyter.domain.progress_range.progress_range import get_progress_batch
+from scapyter.domain.signal_processing.filters import (
+    FilterSpec,
+    SpectrumAccumulator,
+    spectrogram,
+)
 from scapyter.domain.signal_processing.resync.normalized_cross_correlation import (
     NCCResyncProcessor,
 )
@@ -627,6 +634,182 @@ def preview_resync(config: ResyncConfig, first: int, count: int) -> ResyncPrevie
 
 
 # ---------------------------------------------------------------------- #
+# Frequency analysis and filtering
+# ---------------------------------------------------------------------- #
+FILTER_ATTR = "scapyter_filter"  # the FilterConfig JSON, on a filtered file
+# previews read at most this many values (traces x samples) into memory
+PREVIEW_MAX_VALUES = 20_000_000
+
+
+@dataclass(frozen=True)
+class FilterReport:
+    config: FilterConfig
+    trace_range: Range
+    sample_range: Range
+    output_path: str
+
+    @property
+    def trace_count(self) -> int:
+        return self.trace_range.count
+
+
+def _check_new_output(output: Path, reader, input_path: str) -> None:
+    being_read = [input_path, getattr(reader, "source_path", None)]
+    for path in being_read:
+        if path and output.resolve() == Path(path).expanduser().resolve():
+            raise ValueError("The output must be a new file, not a file being read")
+
+
+def run_filter(
+    config: FilterConfig,
+    on_progress: ProgressCallback | None = None,
+) -> FilterReport:
+    """Filter the traces of ``config`` and write them to a new trace file
+    (float32 volts, with every metadata field and the sample period)."""
+    spec = config.filter_spec
+    output = Path(config.resolved_output_path)
+    with open_project_file(config.file_path) as reader:
+        _check_new_output(output, reader, config.file_path)
+        range_parameters = config.resolve_ranges(reader.trace_count, reader.sample_count)
+        trace_range, sample_range = range_parameters.trace_range, range_parameters.sample_range
+        output.parent.mkdir(parents=True, exist_ok=True)
+        partial = output.with_name(output.name + ".part")
+        partial.unlink(missing_ok=True)
+        try:
+            writer = H5ProjectFileWriter(
+                file_path=str(partial),
+                total_traces=trace_range.count,
+                horiz_interval=reader.horiz_interval,
+            )
+            _, batches = get_progress_batch(
+                batch_size=config.batch_size,
+                progress_steps=trace_range.count,
+                trace_range=trace_range,
+            )
+            for batch_range in track(batches, desc="Filter", on_progress=on_progress):
+                batch = reader.get_batch(batch_range, sample_range=sample_range)
+                filtered = spec.apply(batch.traces).astype(np.float32)
+                writer.save_batch(Batch(batch.indices, filtered, batch.metadata))
+            with h5py.File(partial, "a") as hf:
+                hf.attrs[FILTER_ATTR] = config.to_json()
+            os.replace(partial, output)
+        finally:
+            partial.unlink(missing_ok=True)
+    return FilterReport(
+        config=config,
+        trace_range=trace_range,
+        sample_range=sample_range,
+        output_path=str(output),
+    )
+
+
+@dataclass(frozen=True)
+class SpectrumResult:
+    freqs: np.ndarray  # Hz (cycles/sample when sample_rate is 1)
+    power: np.ndarray  # mean power spectral density per frequency
+    filtered: np.ndarray | None  # the same after the filter, if one was given
+    trace_count: int
+    sample_range: Range
+    sample_rate: float
+    segment: int | None  # Welch segment length; None = whole window
+
+
+def compute_spectrum(
+    file_path: str,
+    trace_range: Range,
+    sample_range: Range,
+    sample_rate: float = 1.0,
+    segment: int | None = None,
+    filter_spec: FilterSpec | None = None,
+    batch_size: int = 200,
+    on_progress: ProgressCallback | None = None,
+) -> SpectrumResult:
+    """Mean power spectrum of the traces over ``sample_range``, and of the
+    same traces after ``filter_spec`` when given (one pass over the file)."""
+    if trace_range.count <= 0 or sample_range.count < 2:
+        raise ValueError("Select at least one trace and two samples.")
+    raw = SpectrumAccumulator(sample_rate, segment)
+    filtered = SpectrumAccumulator(sample_rate, segment) if filter_spec is not None else None
+    with open_project_file(file_path) as reader:
+        if trace_range.end > reader.trace_count or sample_range.end > reader.sample_count:
+            raise ValueError("The selected traces or samples are outside the file.")
+        _, batches = get_progress_batch(
+            batch_size=batch_size,
+            progress_steps=trace_range.count,
+            trace_range=trace_range,
+        )
+        for batch_range in track(batches, desc="Spectrum", on_progress=on_progress):
+            traces = reader.get_batch(batch_range, sample_range=sample_range).traces
+            raw.update(traces)
+            if filtered is not None:
+                filtered.update(filter_spec.apply(traces))
+    return SpectrumResult(
+        freqs=raw.freqs,
+        power=raw.mean(),
+        filtered=None if filtered is None else filtered.mean(),
+        trace_count=raw.count,
+        sample_range=sample_range,
+        sample_rate=float(sample_rate),
+        segment=segment,
+    )
+
+
+@dataclass(frozen=True)
+class FilterPreview:
+    indices: list[int]
+    sample_start: int
+    before: np.ndarray  # (traces, samples) as read
+    after: np.ndarray  # the same traces filtered
+
+
+def preview_filter(config: FilterConfig, first: int, count: int) -> FilterPreview:
+    """Filter ``count`` traces from ``first`` in memory (nothing is written).
+    Fewer traces are used if the sample window is very long."""
+    spec = config.filter_spec
+    with open_project_file(config.file_path) as reader:
+        sample_range = config.resolve_ranges(reader.trace_count, reader.sample_count).sample_range
+        count = max(1, min(count, PREVIEW_MAX_VALUES // max(sample_range.count, 1)))
+        last = min(first + count, reader.trace_count)
+        if first >= last:
+            raise ValueError(f"First trace must be below {reader.trace_count}.")
+        traces = np.asarray(reader.get_batch(Range(first, last), sample_range=sample_range).traces)
+    return FilterPreview(
+        indices=list(range(first, last)),
+        sample_start=sample_range.start,
+        before=traces,
+        after=spec.apply(traces),
+    )
+
+
+@dataclass(frozen=True)
+class SpectrogramResult:
+    freqs: np.ndarray
+    samples: np.ndarray  # centre of each time step, in samples of the file
+    power: np.ndarray  # (len(freqs), len(samples))
+    trace_index: int
+
+
+def trace_spectrogram(
+    file_path: str,
+    trace_index: int,
+    sample_range: Range,
+    sample_rate: float = 1.0,
+    segment: int = 256,
+    filter_spec: FilterSpec | None = None,
+) -> SpectrogramResult:
+    """Spectrogram of one trace over ``sample_range`` (filtered first when
+    ``filter_spec`` is given)."""
+    with open_project_file(file_path) as reader:
+        if not 0 <= trace_index < reader.trace_count:
+            raise ValueError(f"Trace {trace_index} is not in the file.")
+        trace = np.asarray(reader.get_single_batch(trace_index, sample_range=sample_range).traces)
+    if filter_spec is not None:
+        trace = filter_spec.apply(trace)
+    freqs, samples, power = spectrogram(trace[0], sample_rate, segment)
+    return SpectrogramResult(freqs, samples + sample_range.start, power, trace_index)
+
+
+# ---------------------------------------------------------------------- #
 # Memory planning
 # ---------------------------------------------------------------------- #
 def estimate_memory(config: AnalysisConfig, trace_count: int, sample_count: int) -> MemoryEstimate:
@@ -640,6 +823,8 @@ def estimate_memory(config: AnalysisConfig, trace_count: int, sample_count: int)
         traces = config.resolve_ranges(trace_count, sample_count).trace_range.count
         return estimate_resync(traces, sample_count, config.batch_size)
     samples = config.resolve_ranges(trace_count, sample_count).sample_count
+    if isinstance(config, FilterConfig):
+        return estimate_filter(samples, config.batch_size)
     if isinstance(config, TvlaConfig):
         return estimate_tvla(samples, config.batch_size)
     if isinstance(config, SnrConfig):

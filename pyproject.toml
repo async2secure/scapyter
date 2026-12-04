@@ -32,6 +32,7 @@ classifiers = [
 gui = [
     "panel>=1.10,<2",
     "nbformat>=5",
+    "scipy",
 ]
 dev = [
     "jupyter",

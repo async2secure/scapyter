@@ -38,6 +38,11 @@ def estimate_resync(trace_count: int, sample_count: int, batch_size: int) -> Mem
     return MemoryEstimate(17 * trace_count, _batch_bytes(batch_size, sample_count))
 
 
+def estimate_filter(sample_count: int, batch_size: int) -> MemoryEstimate:
+    # a batch is read, filtered (float64, forwards and backwards) and written
+    return MemoryEstimate(0, _batch_bytes(batch_size, sample_count))
+
+
 def estimate_cpa(
     byte_count: int, guess_count: int, sample_count: int, batch_size: int, functions_per_byte: int = 1
 ) -> MemoryEstimate:

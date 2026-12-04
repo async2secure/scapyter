@@ -30,6 +30,7 @@ from scapyter.domain.targets.targets import (
     Target,
 )
 from scapyter.application.chosen_modes import CHOSEN_MODES, ChosenMode
+from scapyter.domain.signal_processing.filters import FilterSpec
 from scapyter.application.key_guesses import KeyGuessSpec
 from scapyter.domain.value_object import DataSource, KeyByteGuesses, Range, RangeParameters
 
@@ -515,12 +516,78 @@ def default_resync_output(file_path: str | Path, output_mode: str = "alignment")
     return path.with_name(f"{path.stem}.resync.h5")
 
 
+@dataclass(frozen=True)
+class FilterConfig(AnalysisConfig):
+    """Filter every trace and write the result to a new trace file.
+
+    The traces of ``trace_range`` are read over ``sample_range`` (None: every
+    sample), filtered one by one, and written as float32 volts with all their
+    metadata. Open the output like any trace file to analyse filtered traces.
+
+    The filter fields are those of ``FilterSpec``; frequencies are in Hz for
+    ``sample_rate`` (use 1.0 when the file has no sample period: frequencies
+    are then in cycles per sample).
+
+    output_path: file to write; empty means ``<input>_filtered.h5``.
+    """
+
+    ANALYSIS: ClassVar[str] = "filter"
+
+    kind: str = "lowpass"
+    design: str = "butter"
+    order: int = 4
+    cutoff: float = 0.1
+    cutoff_high: float | None = None
+    sample_rate: float = 1.0
+    ripple_db: float = 1.0
+    attenuation_db: float = 40.0
+    notch_q: float = 30.0
+    zero_phase: bool = True
+    output_path: str = ""
+
+    def __post_init__(self):
+        super().__post_init__()
+        object.__setattr__(self, "output_path", str(self.output_path or ""))
+        self.filter_spec  # validate
+        if Path(self.resolved_output_path).resolve() == Path(self.file_path).resolve():
+            raise ValueError("output_path must differ from the input trace file")
+
+    @property
+    def filter_spec(self) -> FilterSpec:
+        return FilterSpec(
+            kind=self.kind,
+            design=self.design,
+            order=self.order,
+            cutoff=self.cutoff,
+            cutoff_high=self.cutoff_high,
+            sample_rate=self.sample_rate,
+            ripple_db=self.ripple_db,
+            attenuation_db=self.attenuation_db,
+            notch_q=self.notch_q,
+            zero_phase=self.zero_phase,
+        )
+
+    @property
+    def resolved_output_path(self) -> str:
+        if self.output_path:
+            return str(Path(self.output_path).expanduser())
+        return str(default_filter_output(self.file_path))
+
+
+def default_filter_output(file_path: str | Path) -> Path:
+    path = Path(file_path).expanduser()
+    # an alignment file is named <traces>.resync.h5: keep it readable
+    stem = path.name[: -len(".h5")] if path.name.endswith(".h5") else path.stem
+    return path.with_name(f"{stem.replace('.', '_')}_filtered.h5")
+
+
 CONFIG_TYPES: dict[str, type[AnalysisConfig]] = {
     TvlaConfig.ANALYSIS: TvlaConfig,
     CpaConfig.ANALYSIS: CpaConfig,
     ChosenConfig.ANALYSIS: ChosenConfig,
     ResyncConfig.ANALYSIS: ResyncConfig,
     SnrConfig.ANALYSIS: SnrConfig,
+    FilterConfig.ANALYSIS: FilterConfig,
 }
 
 

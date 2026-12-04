@@ -37,19 +37,24 @@ from scapyter.application import memory
 from scapyter.application.analysis_runner import (
     ChosenReport,
     CpaReport,
+    FilterReport,
     KeyRecoveryReport,
     ResyncReport,
     SnrReport,
     TvlaReport,
+    compute_spectrum,
     detect_chosen_groups,
     estimate_memory,
     export_aligned,
+    preview_filter,
     preview_resync,
     run_chosen,
     run_cpa,
+    run_filter,
     run_resync,
     run_snr,
     run_tvla,
+    trace_spectrogram,
 )
 from scapyter.application.chosen_modes import CHOSEN_MODES
 from scapyter.application.config import (
@@ -60,11 +65,13 @@ from scapyter.application.config import (
     ChosenConfig,
     ChosenGroup,
     CpaConfig,
+    FilterConfig,
     RESYNC_PAD_MODES,
     ResyncConfig,
     SnrConfig,
     TvlaConfig,
     config_from_json,
+    default_filter_output,
     default_resync_output,
 )
 from scapyter.application.metadata_inspection import (
@@ -79,13 +86,17 @@ from scapyter.application.results_io import load_report, save_report
 from scapyter.domain.analysis.correlation.key_ranking import ranked_candidates
 from scapyter.domain.key_scheduler import key_rounds, round_keys
 from scapyter.domain.progress import AnalysisCancelled
+from scapyter.domain.signal_processing.filters import BAND_KINDS, FilterSpec, to_db
 from scapyter.domain.value_object import Range
 from scapyter.gui.plotting import (
     RangeSelector,
     correlation_figure,
+    frequency_unit,
     histogram_figure,
     peak_correlation_figure,
     snr_figure,
+    spectrogram_figure,
+    spectrum_figure,
     trace_figure,
     tvla_figure,
 )
@@ -2163,6 +2174,471 @@ class ResyncTab(AnalysisTab):
 
 
 # ---------------------------------------------------------------------- #
+# Frequency analysis and filtering
+# ---------------------------------------------------------------------- #
+FILTER_KIND_LABELS = {
+    "Low pass": "lowpass",
+    "High pass": "highpass",
+    "Band pass": "bandpass",
+    "Band stop": "bandstop",
+    "Notch": "notch",
+}
+FILTER_DESIGN_LABELS = {
+    "Butterworth (flat)": "butter",
+    "Chebyshev I (passband ripple)": "cheby1",
+    "Chebyshev II (stopband ripple)": "cheby2",
+    "Elliptic (steepest)": "ellip",
+    "Bessel (keeps pulse shape)": "bessel",
+    "FIR (linear phase)": "fir",
+}
+SPECTRUM_DEFAULT_TRACES = 500
+
+
+class FrequencyTab(AnalysisTab):
+    """Look at the traces' spectrum and filter them.
+
+    *Spectrum* averages the power spectrum of the selected samples over many
+    traces (optionally before and after the filter) and shows a spectrogram
+    of one trace. *Filter* designs a low/high/band-pass, band-stop or notch
+    filter, previews it on the plotted traces, and Run writes the filtered
+    traces to a new trace file that every other tab can analyse.
+    """
+
+    analysis_name = "filter"
+    config_type = FilterConfig
+    saves_results = False
+    preview_title = "Traces: select the samples to analyse and filter"
+
+    def __init__(self, state: ProjectState, on_output=None, **params):
+        self.on_output = on_output  # called with the output path to open it
+        self.sample_rate = pn.widgets.FloatInput(
+            label="Sample rate (MS/s)", value=0.0, start=0.0, width=150,
+            description="From the file when it records its sample period. 0 = unknown: "
+            "frequencies are then in cycles per sample (Nyquist = 0.5).",
+        )
+        # spectrum
+        self.spectrum_traces = pn.widgets.IntInput(
+            label="Traces to average", value=SPECTRUM_DEFAULT_TRACES, start=1, width=140
+        )
+        self.welch_segment = pn.widgets.IntInput(
+            label="Segment (samples)", value=0, start=0, width=140,
+            description="0 = one spectrum of the whole window (finest resolution). A "
+            "shorter segment averages overlapping pieces: smoother, coarser.",
+        )
+        self.with_filtered = pn.widgets.Checkbox(label="Also after the filter", value=True, align="end")
+        self.spectrum_button = pn.widgets.Button(label="Compute spectrum", color="primary", width=160, align="end")
+        self.spectrogram_trace = pn.widgets.IntInput(label="Spectrogram of trace", value=0, start=0, width=150)
+        self.spectrogram_segment = pn.widgets.IntInput(
+            label="Window (samples)", value=256, start=8, width=130,
+            description="Samples per FFT: longer gives finer frequency, coarser time.",
+        )
+        self.spectrogram_button = pn.widgets.Button(label="Show spectrogram", width=150, align="end")
+        self.spectrum_note = pn.pane.Markdown(margin=(0, 10))
+        self.spectrum_plot = pn.Column(sizing_mode="stretch_width")
+        self.spectrogram_plot = pn.Column(sizing_mode="stretch_width")
+        self.last_spectrum = None
+        self._spectrum_spec = None  # the filter the last spectrum was computed with
+        # filter
+        self.kind = pn.widgets.Select(label="Filter", options=FILTER_KIND_LABELS, value="lowpass", width=130)
+        self.design = pn.widgets.Select(
+            label="Design", options=FILTER_DESIGN_LABELS, value="butter", width=240
+        )
+        self.order = pn.widgets.IntInput(
+            label="Order", value=4, start=1, width=100,
+            description="IIR order (1-20), or the number of taps for FIR (e.g. 101).",
+        )
+        self.cutoff = pn.widgets.FloatInput(label="Cutoff", value=0.0, start=0.0, width=140)
+        self.cutoff_high = pn.widgets.FloatInput(label="High edge", value=0.0, start=0.0, width=140)
+        self.ripple = pn.widgets.FloatInput(label="Ripple (dB)", value=1.0, start=0.01, width=110)
+        self.attenuation = pn.widgets.FloatInput(label="Stopband (dB)", value=40.0, start=1.0, width=120)
+        self.notch_q = pn.widgets.FloatInput(
+            label="Q", value=30.0, start=0.1, width=90,
+            description="Notch quality: centre frequency / width. Higher = narrower notch.",
+        )
+        self.zero_phase = pn.widgets.Checkbox(
+            label="Zero phase (no time shift)", value=True, align="end",
+        )
+        self.filter_note = pn.pane.Markdown(margin=(0, 10))
+        self.filter_preview_button = pn.widgets.Button(label="Preview filter", width=140)
+        self.filter_preview_plots = pn.Column(sizing_mode="stretch_width")
+        self.last_preview = None
+        self.output_path = pn.widgets.TextInput(
+            label="Filtered traces (.h5)", sizing_mode="stretch_width", min_width=300
+        )
+        self.open_output = pn.widgets.Checkbox(label="Open the filtered traces when done", value=True)
+        self._output_auto = True
+        self._setting_output = False
+        super().__init__(state, **params)
+        self.run_button.label = "Write filtered traces"
+        self.run_button.width = 180
+
+        self.spectrum_button.on_click(self._on_spectrum)
+        self.spectrogram_button.on_click(self._on_spectrogram)
+        self.filter_preview_button.on_click(self._on_filter_preview)
+        self.output_path.param.watch(self._on_output_edited, "value")
+        for widget in self.filter_widgets():
+            widget.param.watch(self._on_filter_changed, "value")
+        self.sample_rate.param.watch(self._on_rate_changed, "value")
+        state.param.watch(self._on_file, "file_path")
+        self._default_cutoffs()
+        self._on_file()
+        self._on_filter_changed()
+
+    def filter_widgets(self) -> list:
+        return [self.kind, self.design, self.order, self.cutoff, self.cutoff_high,
+                self.ripple, self.attenuation, self.notch_q, self.zero_phase]
+
+    # -- units ----------------------------------------------------------- #
+    @property
+    def rate_hz(self) -> float:
+        """Sample rate in Hz, or 1.0 (cycles per sample) when unknown."""
+        rate = self.sample_rate.value or 0.0
+        return rate * 1e6 if rate > 0 else 1.0
+
+    @property
+    def unit(self) -> tuple[float, str]:
+        return frequency_unit(self.rate_hz)
+
+    def _update_labels(self) -> None:
+        _, unit = self.unit
+        band = self.kind.value in BAND_KINDS
+        if self.kind.value == "notch":
+            self.cutoff.label = f"Centre ({unit})"
+        elif band:
+            self.cutoff.label = f"Low edge ({unit})"
+        else:
+            self.cutoff.label = f"Cutoff ({unit})"
+        self.cutoff_high.label = f"High edge ({unit})"
+
+    def _default_cutoffs(self) -> None:
+        scale, _ = self.unit
+        nyquist = self.rate_hz / 2 / scale
+        self.cutoff.value = round(nyquist / 4, 6)
+        self.cutoff_high.value = round(nyquist / 2, 6)
+
+    # -- widgets --------------------------------------------------------- #
+    def _on_output_edited(self, event) -> None:
+        if not self._setting_output:
+            self._output_auto = not event.new.strip()
+
+    def _set_output(self, path: str) -> None:
+        self._setting_output = True
+        try:
+            self.output_path.value = path
+        finally:
+            self._setting_output = False
+
+    def _on_file(self, event=None) -> None:
+        self.spectrum_plot.clear()
+        self.spectrogram_plot.clear()
+        self.filter_preview_plots.clear()
+        self.spectrum_note.object = ""
+        self.last_spectrum = None
+        if not self.state.loaded:
+            return
+        interval = self.state.horiz_interval
+        rate = round(1e-6 / interval, 9) if interval else 0.0
+        if rate != self.sample_rate.value:
+            self.sample_rate.value = rate  # resets the cutoffs
+        elif not self._spec_or_none():
+            self._default_cutoffs()
+        self.spectrum_traces.value = min(SPECTRUM_DEFAULT_TRACES, max(self.state.trace_count, 1))
+        self.spectrogram_trace.end = max(self.state.trace_count - 1, 0)
+        if self.spectrogram_trace.value >= self.state.trace_count:
+            self.spectrogram_trace.value = 0
+        if self._output_auto:
+            self._set_output(str(default_filter_output(self.state.file_path)))
+
+    def _on_rate_changed(self, event=None) -> None:
+        self._default_cutoffs()
+        self._on_filter_changed()
+
+    def _on_filter_changed(self, event=None) -> None:
+        kind, design = self.kind.value, self.design.value
+        iir = kind != "notch"
+        self.cutoff_high.visible = kind in BAND_KINDS
+        self.design.visible = iir
+        self.order.visible = iir
+        self.ripple.visible = iir and design in ("cheby1", "ellip")
+        self.attenuation.visible = iir and design in ("cheby2", "ellip")
+        self.notch_q.visible = kind == "notch"
+        if event is not None and event.obj is self.design:
+            if design == "fir" and self.order.value <= 20:
+                self.order.value = 101
+            elif design != "fir" and self.order.value > 20:
+                self.order.value = 4
+        self._update_labels()
+        try:
+            spec = self.filter_spec()
+        except ValueError as exc:
+            self.filter_note.object = f"⚠️ {exc}"
+        else:
+            self.filter_note.object = f"**{spec.describe()}**" + (
+                " · forwards and backwards: no time shift, twice the attenuation (dB)"
+                if spec.zero_phase
+                else " · causal (one pass): the output is delayed, as by an analog filter"
+            )
+        self._redraw_spectrum()
+
+    def _set_running(self, running: bool) -> None:
+        super()._set_running(running)
+        self.spectrum_button.disabled = running
+        self.spectrogram_button.disabled = running
+        self.filter_preview_button.disabled = running
+
+    # -- config ---------------------------------------------------------- #
+    def filter_spec(self) -> FilterSpec:
+        scale, _ = self.unit
+        band = self.kind.value in BAND_KINDS
+        return FilterSpec(
+            kind=self.kind.value,
+            design=self.design.value,
+            order=self.order.value,
+            cutoff=(self.cutoff.value or 0.0) * scale,
+            cutoff_high=(self.cutoff_high.value or 0.0) * scale if band else None,
+            sample_rate=self.rate_hz,
+            ripple_db=self.ripple.value,
+            attenuation_db=self.attenuation.value,
+            notch_q=self.notch_q.value,
+            zero_phase=self.zero_phase.value,
+        )
+
+    def _spec_or_none(self) -> FilterSpec | None:
+        try:
+            return self.filter_spec()
+        except (ValueError, TypeError):
+            return None
+
+    def build_config(self, **common) -> FilterConfig:
+        spec = self.filter_spec()
+        return FilterConfig(
+            **common,
+            kind=spec.kind,
+            design=spec.design,
+            order=spec.order,
+            cutoff=spec.cutoff,
+            cutoff_high=spec.cutoff_high,
+            sample_rate=spec.sample_rate,
+            ripple_db=spec.ripple_db,
+            attenuation_db=spec.attenuation_db,
+            notch_q=spec.notch_q,
+            zero_phase=spec.zero_phase,
+            output_path=self.output_path.value.strip(),
+        )
+
+    def apply_config(self, config: FilterConfig) -> None:
+        rate = 0.0 if config.sample_rate == 1.0 else config.sample_rate / 1e6
+        self.sample_rate.value = rate
+        scale, _ = frequency_unit(config.sample_rate)
+        self.kind.value = config.kind
+        self.design.value = config.design
+        self.order.value = config.order
+        self.cutoff.value = config.cutoff / scale
+        if config.cutoff_high is not None:
+            self.cutoff_high.value = config.cutoff_high / scale
+        self.ripple.value = config.ripple_db
+        self.attenuation.value = config.attenuation_db
+        self.notch_q.value = config.notch_q
+        self.zero_phase.value = config.zero_phase
+        self._output_auto = not config.output_path
+        self._set_output(config.resolved_output_path)
+        self._on_filter_changed()
+
+    def option_widgets(self):
+        return [self.sample_rate]
+
+    # -- spectrum -------------------------------------------------------- #
+    def _selected(self) -> tuple[Range, Range]:
+        _require_file(self.state)
+        trace_range, sample_range = self.ranges.ranges()
+        trace_range = trace_range or Range(0, self.state.trace_count)
+        sample_range = sample_range or Range(0, self.state.sample_count)
+        for name, value, limit in (
+            ("trace", trace_range, self.state.trace_count),
+            ("sample", sample_range, self.state.sample_count),
+        ):
+            if not value.is_valid or value.start < 0 or value.end > limit:
+                raise ValueError(f"Invalid {name} range {value.as_tuple}.")
+        return trace_range, sample_range
+
+    async def _on_spectrum(self, event=None) -> None:
+        try:
+            trace_range, sample_range = self._selected()
+            spec = self.filter_spec() if self.with_filtered.value else None
+        except ValueError as exc:
+            self._show_message(str(exc), "danger")
+            return
+        count = min(self.spectrum_traces.value or 1, trace_range.count)
+        traces = Range(trace_range.start, trace_range.start + count)
+        segment = self.welch_segment.value or None
+        file_path, rate, batch_size = self.state.file_path, self.rate_hz, self.batch_size.value
+
+        def job(on_progress):
+            return compute_spectrum(
+                file_path, traces, sample_range, rate, segment, spec, batch_size, on_progress
+            )
+
+        def done(result):
+            self.message.visible = False
+            self.last_spectrum = result
+            self._spectrum_spec = spec
+            self._redraw_spectrum()
+
+        await self.run_job("Computing the spectrum…", job, done)
+
+    def _redraw_spectrum(self) -> None:
+        result = self.last_spectrum
+        if result is None:
+            return
+        spec = self._spec_or_none()
+        spectra = {"traces": to_db(result.power)}
+        if result.filtered is not None and spec == self._spectrum_spec:
+            spectra["filtered"] = to_db(result.filtered)
+        scale, unit = frequency_unit(result.sample_rate)
+        fig, _ = spectrum_figure(
+            result.freqs,
+            spectra,
+            sample_rate=result.sample_rate,
+            response=spec.response if spec is not None and spec.sample_rate == result.sample_rate else None,
+            edges=spec.edges if spec is not None else (),
+        )
+        peak_bin = int(np.argmax(result.power[1:])) + 1 if len(result.power) > 1 else 0
+        resolution = (result.freqs[1] - result.freqs[0]) / scale if len(result.freqs) > 1 else 0
+        stale = (
+            "  \nThe filter changed since: *Compute spectrum* again for the filtered curve."
+            if result.filtered is not None and "filtered" not in spectra
+            else ""
+        )
+        self.spectrum_note.object = (
+            f"Mean of **{result.trace_count:,}** traces, samples "
+            f"{result.sample_range.start:,}–{result.sample_range.end:,} · strongest component "
+            f"(above DC) at **{result.freqs[peak_bin] / scale:.4g} {unit}** · resolution "
+            f"{resolution:.3g} {unit}. Dashed green: the filter's gain; dotted red: its "
+            f"cutoffs. Click a legend entry to hide a curve.{stale}"
+        )
+        self.spectrum_plot[:] = [pn.pane.Bokeh(fig, sizing_mode="stretch_width")]
+
+    def _on_spectrogram(self, event=None) -> None:
+        try:
+            _, sample_range = self._selected()
+            spec = self.filter_spec() if self.with_filtered.value else None
+            result = trace_spectrogram(
+                self.state.file_path,
+                self.spectrogram_trace.value,
+                sample_range,
+                self.rate_hz,
+                self.spectrogram_segment.value,
+                spec,
+            )
+        except Exception as exc:
+            self._show_message(str(exc), "danger")
+            return
+        self.message.visible = False
+        title = f"Spectrogram of trace {result.trace_index}" + (" (filtered)" if spec else "")
+        fig = spectrogram_figure(
+            result.freqs, result.samples, to_db(result.power),
+            sample_rate=self.rate_hz, title=title,
+        )
+        self.spectrogram_plot[:] = [pn.pane.Bokeh(fig, sizing_mode="stretch_width")]
+
+    # -- filter preview -------------------------------------------------- #
+    def _on_filter_preview(self, event=None) -> None:
+        try:
+            config = self.config_from_widgets()
+            preview = preview_filter(
+                config, self.preview.first_trace.value, self.preview.trace_count.value
+            )
+        except Exception as exc:
+            self._show_message(str(exc), "danger")
+            return
+        self.message.visible = False
+        self.last_preview = preview
+        y_label = "Volts" if self.state.is_raw else "Amplitude"
+        figures = []
+        for title, data in (("Before", preview.before), ("After", preview.after)):
+            fig, _ = trace_figure(data, preview.indices, preview.sample_start, y_label=y_label, height=300)
+            fig.title.text = f"{title}: traces {preview.indices[0]}–{preview.indices[-1]}"
+            figures.append(pn.pane.Bokeh(fig, sizing_mode="stretch_width"))
+        self.filter_preview_plots[:] = figures
+
+    # -- running --------------------------------------------------------- #
+    def run_analysis(self, config, on_progress) -> FilterReport:
+        return run_filter(config, on_progress=on_progress)
+
+    def show_report(self, report: FilterReport) -> None:
+        size = memory.format_bytes(Path(report.output_path).stat().st_size)
+        self.results[:] = [
+            pn.pane.Markdown(
+                f"✅ Wrote **{report.trace_count:,}** filtered traces "
+                f"(samples {report.sample_range.start:,}–{report.sample_range.end:,}, "
+                f"{report.config.filter_spec.describe()}) to `{report.output_path}` ({size}). "
+                "Open it like any trace file to analyse the filtered traces."
+            )
+        ]
+        if self.open_output.value and self.on_output is not None:
+            self.on_output(report.output_path)
+
+    def __panel__(self):
+        spectrum = pn.Card(
+            pn.pane.Markdown(
+                "Average power spectrum of the selected samples: clock harmonics, "
+                "switching noise and interference show up as peaks. Pick a filter "
+                "below to see its gain on top."
+            ),
+            pn.FlexBox(
+                self.spectrum_traces, self.welch_segment, self.with_filtered,
+                self.spectrum_button, align_items="flex-end", sizing_mode="stretch_width",
+            ),
+            self.spectrum_note,
+            self.spectrum_plot,
+            pn.FlexBox(
+                self.spectrogram_trace, self.spectrogram_segment, self.spectrogram_button,
+                align_items="flex-end", sizing_mode="stretch_width",
+            ),
+            self.spectrogram_plot,
+            title="Spectrum",
+            collapsible=True,
+            sizing_mode="stretch_width",
+        )
+        filter_card = pn.Card(
+            pn.FlexBox(*self.filter_widgets(), align_items="flex-end", sizing_mode="stretch_width"),
+            self.filter_note,
+            pn.Row(
+                self.filter_preview_button,
+                pn.pane.Markdown(
+                    "filters the traces plotted above, without writing anything", margin=(8, 10)
+                ),
+            ),
+            self.filter_preview_plots,
+            pn.Row(self.output_path, self.open_output, sizing_mode="stretch_width"),
+            pn.Row(
+                self.run_button,
+                self.cancel_button,
+                pn.Spacer(width=20),
+                self.save_config,
+                self.export_notebook,
+                self.load_config,
+                align="end",
+            ),
+            self.memory_note,
+            title="Filter",
+            collapsible=True,
+            sizing_mode="stretch_width",
+        )
+        return pn.Column(
+            pn.Card(self.preview, title=self.preview_title, collapsible=True, sizing_mode="stretch_width"),
+            pn.FlexBox(self.ranges.row(), self.batch_size, self.sample_rate, sizing_mode="stretch_width"),
+            self.progress,
+            self.progress_text,
+            self.message,
+            spectrum,
+            filter_card,
+            self.results,
+            sizing_mode="stretch_width",
+        )
+
+
+# ---------------------------------------------------------------------- #
 # AES key schedule
 # ---------------------------------------------------------------------- #
 def _round_label(key_length: int, key_round: int) -> str:
@@ -2275,6 +2751,7 @@ class ScapyterApp(pn.viewable.Viewer):
         self.cpa = CpaTab(self.state)
         self.chosen = ChosenTab(self.state)
         self.resync = ResyncTab(self.state, on_output=self.project.load)
+        self.frequency = FrequencyTab(self.state, on_output=self.project.load)
         self.key_schedule = KeyScheduleTab(self.state)
         if file_path:
             self.project.load(str(file_path))
@@ -2298,6 +2775,7 @@ class ScapyterApp(pn.viewable.Viewer):
                     ),
                 ),
                 ("Resync", self.resync),
+                ("Frequency", self.frequency),
                 ("TVLA", self.tvla),
                 ("SNR", self.snr),
                 ("CPA", self.cpa),
