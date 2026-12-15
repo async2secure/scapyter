@@ -17,6 +17,15 @@ pip install "scapyter[gui] @ git+https://github.com/async2secure/scapyter.git"
 scapyter-gui data/smart-card-project/smart_card_project.sx
 ```
 
+Or, from a clone of this repository, run the launcher for your system. The
+first run creates a `.venv` and installs everything (Python 3.12+ needed);
+later runs start at once. Arguments are passed to the GUI:
+
+```bash
+./run_gui.sh data/smart-card-project/smart_card_project.sx    # Ubuntu / macOS
+run_gui.bat data\smart-card-project\smart_card_project.sx    # Windows (or double-click)
+```
+
 - **Traces**: overlay traces to check noise, or stack them to spot misalignment.
   Scroll to zoom the time axis and drag to box-zoom. Long traces are shown as a
   min/max envelope that sharpens as you zoom in.
