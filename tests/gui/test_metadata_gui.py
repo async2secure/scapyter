@@ -83,3 +83,14 @@ def test_inspector_without_a_file():
     app = ScapyterApp()
     assert "No file loaded" in app.metadata.summary[0].object
     assert app.cpa.data_source.select.options == ["plaintext", "ciphertext"]
+
+
+def test_target_dropdown_shows_each_operation(custom_file):  # noqa: F811
+    from scapyter.application.config import TARGET_FORMULAS, TARGETS
+
+    assert set(TARGET_FORMULAS) == set(TARGETS)  # a new target needs its formula
+    app = ScapyterApp(custom_file)
+    labels = {value: label for label, value in app.cpa.target.options.items()}
+    assert labels["ShiftRowsInvSboxXor"] == "ShiftRowsInvSboxXor: SR(CT) ^ ISB(CT ^ KEY)"
+    app.cpa.target.value = "ShiftRowsInvSboxXor"
+    assert app.cpa.target.value == "ShiftRowsInvSboxXor"  # configs keep the name

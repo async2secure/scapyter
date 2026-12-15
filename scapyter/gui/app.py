@@ -66,6 +66,7 @@ from scapyter.application.config import (
     DATA_SOURCES,
     LEAKAGE_FUNCTIONS,
     TARGETS,
+    target_options,
     AnalysisConfig,
     ChosenConfig,
     ChosenGroup,
@@ -1608,7 +1609,7 @@ class CpaTab(AnalysisTab):
     config_type = CpaConfig
 
     def __init__(self, state: ProjectState, **params):
-        self.target = pn.widgets.Select(label="Target", options=list(TARGETS), value="SboxOutput", width=230)
+        self.target = pn.widgets.Select(label="Target", options=target_options(), value="SboxOutput", width=300)
         self.leakage_function = pn.widgets.Select(
             label="Leakage model", options=list(LEAKAGE_FUNCTIONS), value="HammingWeight", width=150
         )
@@ -1682,7 +1683,7 @@ class SnrTab(AnalysisTab):
     config_type = SnrConfig
 
     def __init__(self, state: ProjectState, **params):
-        self.target = pn.widgets.Select(label="Target", options=list(TARGETS), value="SboxOutput", width=230)
+        self.target = pn.widgets.Select(label="Target", options=target_options(), value="SboxOutput", width=300)
         self.leakage_function = pn.widgets.Select(
             label="Group by",
             options={"Value (256 classes)": "Value", "Hamming weight (9 classes)": "HammingWeight"},

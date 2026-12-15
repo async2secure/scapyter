@@ -44,6 +44,24 @@ TARGETS: dict[str, type[Target]] = {
     "SboxInputOutputHammingDistance": SboxInputOutputHammingDistance,
 }
 
+# the operation each target computes for one byte, for display
+TARGET_FORMULAS: dict[str, str] = {
+    "SboxOutput": "SB(PT ^ KEY)",
+    "InvSboxOutput": "ISB(CT ^ KEY)",
+    "InverseShiftRowInvSboxOutput": "ISB(ISR(CT) ^ KEY)",
+    "ShiftRowsInvSboxXor": "SR(CT) ^ ISB(CT ^ KEY)",
+    "SboxInputOutputHammingDistance": "(PT ^ KEY) ^ SB(PT ^ KEY)",
+}
+
+
+def target_options() -> dict[str, str]:
+    """Dropdown labels (name and operation) mapped to target names."""
+    return {
+        f"{name}: {TARGET_FORMULAS[name]}" if name in TARGET_FORMULAS else name: name
+        for name in TARGETS
+    }
+
+
 LEAKAGE_FUNCTIONS: dict[str, type[LeakageFunction]] = {
     "HammingWeight": HammingWeight,
     "Value": Value,
