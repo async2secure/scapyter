@@ -21,7 +21,11 @@ from scapyter.domain.leakage_functions.leakage_functions import (
     LeakageFunction,
     Value,
 )
+import numpy as np
+
 from scapyter.domain.targets.targets import (
+    DecryptLastRoundHD,
+    DecryptRound13HD,
     InverseShiftRowInvSboxOutput,
     InvSboxOutput,
     SboxInputOutputHammingDistance,
@@ -42,6 +46,7 @@ TARGETS: dict[str, type[Target]] = {
     "InverseShiftRowInvSboxOutput": InverseShiftRowInvSboxOutput,
     "ShiftRowsInvSboxXor": ShiftRowsInvSboxXor,
     "SboxInputOutputHammingDistance": SboxInputOutputHammingDistance,
+    "DecryptLastRoundHD": DecryptLastRoundHD,
 }
 
 # the operation each target computes for one byte, for display
@@ -51,15 +56,52 @@ TARGET_FORMULAS: dict[str, str] = {
     "InverseShiftRowInvSboxOutput": "ISB(ISR(CT) ^ KEY)",
     "ShiftRowsInvSboxXor": "SR(CT) ^ ISB(CT ^ KEY)",
     "SboxInputOutputHammingDistance": "(PT ^ KEY) ^ SB(PT ^ KEY)",
+    "DecryptLastRoundHD": "SB(BO ^ K0) ^ ISR(BO)   [BO = block_output]",
+    "DecryptRound13HD": "SB(MC(R13) ^ K1) ^ ISR(R13), R13 = SR(SB(BO ^ K0))",
 }
 
 
-def target_options() -> dict[str, str]:
-    """Dropdown labels (name and operation) mapped to target names."""
+@dataclass(frozen=True)
+class KeyedTarget:
+    """A target that is built from one round key the attack already knows,
+    e.g. a later-round attack that needs the key found by an earlier one."""
+
+    target_class: type[Target]
+    round_key_name: str  # for display, e.g. "K0"
+    round_key_kwarg: str  # the constructor's keyword, e.g. "round_key_0"
+
+    def build(self, round_key: bytes) -> Target:
+        key = np.frombuffer(round_key, dtype=np.uint8)
+        return self.target_class(**{self.round_key_kwarg: key})
+
+
+# Targets selectable by name in CPA that also need a round key (CpaConfig.round_key).
+KEYED_TARGETS: dict[str, KeyedTarget] = {
+    "DecryptRound13HD": KeyedTarget(DecryptRound13HD, "K0", "round_key_0"),
+}
+
+
+def target_options(include_keyed: bool = False) -> dict[str, str]:
+    """Dropdown labels (name and operation) mapped to target names.
+
+    include_keyed adds the targets that need a round key, for analyses whose
+    config can carry one (CPA).
+    """
+    names = [*TARGETS, *(KEYED_TARGETS if include_keyed else ())]
     return {
         f"{name}: {TARGET_FORMULAS[name]}" if name in TARGET_FORMULAS else name: name
-        for name in TARGETS
+        for name in names
     }
+
+
+def build_target(name: str, round_key: bytes | None = None) -> Target:
+    """Instantiate a target by name; keyed targets need their round key."""
+    if name in KEYED_TARGETS:
+        keyed = KEYED_TARGETS[name]
+        if round_key is None:
+            raise ValueError(f"{name} needs the round key {keyed.round_key_name}")
+        return keyed.build(round_key)
+    return TARGETS[name]()
 
 
 LEAKAGE_FUNCTIONS: dict[str, type[LeakageFunction]] = {
@@ -100,16 +142,20 @@ def _check_key_guesses(spec: str, known_key: str | None) -> None:
         raise ValueError(f"key_guesses {spec!r} needs a known key")
 
 
-def _check_model_fields(config) -> None:
-    """Validate data_source/target/leakage_function/byte_locations."""
+def _check_model_fields(config, allow_keyed: bool = False) -> None:
+    """Validate data_source/target/leakage_function/byte_locations.
+
+    allow_keyed: accept KEYED_TARGETS too (the config carries a round key).
+    """
     object.__setattr__(
         config, "byte_locations", tuple(int(b) for b in config.byte_locations)
     )
     # any metadata field; whether it fits is checked against the file at run time
     if not isinstance(config.data_source, str) or not config.data_source.strip():
         raise ValueError("data_source must name a metadata field, e.g. 'plaintext'")
-    if config.target not in TARGETS:
-        raise ValueError(f"target must be one of {sorted(TARGETS)}, got {config.target!r}")
+    allowed = [*TARGETS, *(KEYED_TARGETS if allow_keyed else ())]
+    if config.target not in allowed:
+        raise ValueError(f"target must be one of {sorted(allowed)}, got {config.target!r}")
     if config.leakage_function not in LEAKAGE_FUNCTIONS:
         raise ValueError(
             f"leakage_function must be one of {sorted(LEAKAGE_FUNCTIONS)}, "
@@ -236,10 +282,13 @@ class CpaConfig(AnalysisConfig):
     """Correlation power analysis over one or more key bytes.
 
     known_key: optional hex key (16 bytes) used to report the rank of the
-    correct key byte, and by key_guesses "known"/"known+N".
+    correct key byte, and by key_guesses "known"/"known+N". It is the key the
+    target recovers (e.g. K1 for DecryptRound13HD).
     key_guesses: which key-byte values to test, see
     ``scapyter.application.key_guesses`` ("all", "known", "known+20",
     "0x00-0x0F, 0x2B").
+    round_key: hex round key (16 bytes) that a KEYED_TARGETS target needs,
+    e.g. K0 for DecryptRound13HD; must be None for other targets.
     """
 
     ANALYSIS: ClassVar[str] = "cpa"
@@ -250,10 +299,24 @@ class CpaConfig(AnalysisConfig):
     byte_locations: tuple[int, ...] = field(default_factory=lambda: tuple(range(16)))
     known_key: str | None = None
     key_guesses: str = "all"
+    round_key: str | None = None
 
     def __post_init__(self):
         super().__post_init__()
-        _check_model_fields(self)
+        _check_model_fields(self, allow_keyed=True)
+
+        if self.round_key is not None and self.round_key.strip() == "":
+            object.__setattr__(self, "round_key", None)
+        keyed = KEYED_TARGETS.get(self.target)
+        if keyed is not None:
+            if self.round_key is None:
+                raise ValueError(f"target {self.target} needs the round key {keyed.round_key_name}")
+            if len(self.round_key_bytes) != 16:
+                raise ValueError(
+                    f"round_key {keyed.round_key_name} must be 16 bytes (32 hex characters)"
+                )
+        elif self.round_key is not None:
+            raise ValueError(f"target {self.target} takes no round key")
 
         if self.known_key is not None:
             if self.known_key.strip() == "":
@@ -267,6 +330,15 @@ class CpaConfig(AnalysisConfig):
         if self.known_key is None:
             return None
         return _parse_hex(self.known_key, "known_key")
+
+    @property
+    def round_key_bytes(self) -> bytes | None:
+        if self.round_key is None:
+            return None
+        return _parse_hex(self.round_key, "round_key")
+
+    def build_target(self) -> Target:
+        return build_target(self.target, self.round_key_bytes)
 
     def guesses_for(self, byte_location: int) -> KeyByteGuesses:
         return KeyGuessSpec.parse(self.key_guesses).for_byte(byte_location, self.known_key_bytes)

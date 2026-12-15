@@ -19,7 +19,14 @@ SCAN_CHUNK = 100_000  # traces of metadata per read
 DISTINCT_LIMIT = 1_000_000  # count distinct rows only up to this many traces
 
 # targets that rearrange the whole 16-byte block (ShiftRows), so need every column
-FULL_BLOCK_TARGETS = frozenset({"InverseShiftRowInvSboxOutput", "ShiftRowsInvSboxXor"})
+FULL_BLOCK_TARGETS = frozenset(
+    {
+        "InverseShiftRowInvSboxOutput",
+        "ShiftRowsInvSboxXor",
+        "DecryptLastRoundHD",
+        "DecryptRound13HD",
+    }
+)
 
 
 @dataclass(frozen=True)

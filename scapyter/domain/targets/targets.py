@@ -118,6 +118,75 @@ class SboxOutput(Target):
         return SBOX[state]
 
 
+class DecryptLastRoundHD(Target):
+    """Hamming-distance leakage of the LAST decryption round (AES-128 or -256).
+
+    The decryption counterpart of ``ShiftRowsInvSboxXor``: use it on a trace
+    set captured while *decrypting*, where a round-based hardware register leaks
+    the Hamming distance between consecutive round outputs.
+
+    The last inverse-cipher round has no InvMixColumns, so its register goes
+    from R = ShiftRows(SBOX(out ^ K0)) to the round output ``out`` byte by byte,
+    where ``out`` is the AES core output (the ``block_output`` metadata field:
+    plaintext ^ previous ciphertext/IV in CBC). The per-byte distance is
+
+        SBOX(out[b] ^ K0[b]) ^ InvShiftRows(out)[b].
+
+    ``known_data`` is ``block_output``; the recovered key is K0, which for
+    AES-256 is the first 16 bytes of the master key.
+    """
+
+    def calculate(
+        self,
+        known_data: np.ndarray,
+        byte_location: int,
+        key_guess: int,
+        meta: dict[str, np.ndarray] | None = None,
+    ) -> np.ndarray:
+        s = SBOX[known_data[:, byte_location] ^ np.uint8(key_guess)]
+        return s ^ inverse_shift_rows(known_data)[:, byte_location]
+
+
+class DecryptRound13HD(Target):
+    """Hamming-distance leakage of AES-256 decryption round 13, with K0 known.
+
+    The second stage of the HD-per-round AES-256 decryption attack. Once
+    ``DecryptLastRoundHD`` has recovered K0, the round-13 register
+
+        R13 = ShiftRows(SBOX(block_output ^ K0))
+
+    is known, and round 13's register transition R12 -> R13 leaks, byte by byte,
+
+        SBOX(MixColumns(R13)[b] ^ K1[b]) ^ InvShiftRows(R13)[b].
+
+    ``known_data`` is ``block_output``; the recovered key is K1, the AES-256
+    master key's second 16 bytes, so K0 || K1 is the whole 256-bit key. Unlike
+    the last-round target this one needs K0, so construct it directly rather
+    than selecting it by name.
+    """
+
+    def __init__(self, round_key_0: np.ndarray) -> None:
+        k0 = np.asarray(round_key_0, dtype=np.uint8)
+        if k0.shape != (16,):
+            raise ValueError(f"round_key_0 must be 16 bytes, got shape {k0.shape}")
+        self._register13 = _KnownPartCache(
+            lambda block_output: shift_rows(SBOX[block_output ^ k0])
+        )
+        self._mixed = _KnownPartCache(mix_columns)
+        self._shifted = _KnownPartCache(inverse_shift_rows)
+
+    def calculate(
+        self,
+        known_data: np.ndarray,
+        byte_location: int,
+        key_guess: int,
+        meta: dict[str, np.ndarray] | None = None,
+    ) -> np.ndarray:
+        register13 = self._register13(known_data)
+        s = SBOX[self._mixed(register13)[:, byte_location] ^ np.uint8(key_guess)]
+        return s ^ self._shifted(register13)[:, byte_location]
+
+
 class SboxInputOutputHammingDistance(Target):
 
     def calculate(

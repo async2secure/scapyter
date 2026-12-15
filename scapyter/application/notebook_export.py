@@ -11,6 +11,7 @@ import nbformat
 from nbformat.v4 import new_code_cell, new_markdown_cell, new_notebook
 
 from scapyter.application.config import (
+    KEYED_TARGETS,
     AnalysisConfig,
     ChosenConfig,
     CpaConfig,
@@ -141,12 +142,25 @@ def cpa_notebook(config: CpaConfig) -> nbformat.NotebookNode:
     known_key_expr = "None" if known_key is None else f"bytes.fromhex({known_key.hex()!r})"
     first_byte = config.byte_locations[0]
 
+    keyed = KEYED_TARGETS.get(config.target)
+    if keyed is None:
+        round_key_lines, target_expr, numpy_import = [], f"{config.target}()", []
+    else:
+        round_key_lines = [
+            f"round_key = np.frombuffer(bytes.fromhex({config.round_key_bytes.hex()!r}), dtype=np.uint8)"
+            f"  # {keyed.round_key_name}",
+            "",
+        ]
+        target_expr = f"{config.target}({keyed.round_key_kwarg}=round_key)"
+        numpy_import = ["import numpy as np"]
+
     cells = [
         new_markdown_cell(_config_markdown("Correlation power analysis", config)),
         new_code_cell(
             _setup_cell(
                 config,
                 [
+                    *numpy_import,
                     "from scapyter.application.analysis.correlation.multiple_correlation_service import MultiCorrelationService",
                     "from scapyter.application.trace.trace_batch_service import TraceBatchService",
                     "from scapyter.domain.analysis.correlation.cpa import CpaCorrelation",
@@ -165,12 +179,13 @@ def cpa_notebook(config: CpaConfig) -> nbformat.NotebookNode:
                 [
                     f"byte_locations = {list(config.byte_locations)!r}",
                     "",
+                    *round_key_lines,
                     *_key_guess_lines(config, config.byte_locations),
                     "correlation_functions = [",
                     "    CorrelationFunction(",
                     "        correlation=CpaCorrelation(),",
                     "        leakage_model=LeakageModel(",
-                    f"            target={config.target}(),",
+                    f"            target={target_expr},",
                     f"            leakage_function={config.leakage_function}(),",
                     "            byte_location=byte_location,",
                     "            key_byte_guesses=" + (

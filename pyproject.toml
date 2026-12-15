@@ -17,6 +17,7 @@ dependencies = [
     "pandas",
     "jinja2",
     "tqdm",
+    "scipy",  # signal filters, imported by scapyter.application.config
 ]
 
 authors = [
@@ -32,7 +33,6 @@ classifiers = [
 gui = [
     "panel>=1.10,<2",
     "nbformat>=5",
-    "scipy",
 ]
 dev = [
     "jupyter",

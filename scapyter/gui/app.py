@@ -26,6 +26,7 @@ import asyncio
 import io
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -50,6 +51,8 @@ from scapyter.application.analysis_runner import (
     export_aligned,
     preview_elastic,
     preview_filter,
+    alignment_check_config,
+    check_alignment,
     preview_resync,
     run_chosen,
     run_cpa,
@@ -64,6 +67,7 @@ from scapyter.application.analysis_runner import (
 from scapyter.application.chosen_modes import CHOSEN_MODES
 from scapyter.application.config import (
     DATA_SOURCES,
+    KEYED_TARGETS,
     LEAKAGE_FUNCTIONS,
     TARGETS,
     target_options,
@@ -1609,7 +1613,9 @@ class CpaTab(AnalysisTab):
     config_type = CpaConfig
 
     def __init__(self, state: ProjectState, **params):
-        self.target = pn.widgets.Select(label="Target", options=target_options(), value="SboxOutput", width=300)
+        self.target = pn.widgets.Select(
+            label="Target", options=target_options(include_keyed=True), value="SboxOutput", width=300
+        )
         self.leakage_function = pn.widgets.Select(
             label="Leakage model", options=list(LEAKAGE_FUNCTIONS), value="HammingWeight", width=150
         )
@@ -1622,8 +1628,35 @@ class CpaTab(AnalysisTab):
         self.data_source = KnownDataInput(state, self.target, self.byte_locations)
         self.known_key = KeyInput(state, "Known key (hex)")
         self.key_guesses = key_guess_input()
+        # round key for targets that build on an earlier attack (KEYED_TARGETS)
+        self.round_key = pn.widgets.TextInput(label="Round key", placeholder="hex", width=300)
+        self.use_recovered = pn.widgets.Button(
+            label="Use recovered key", width=150, align="end",
+            description="Fill the round key with the key the last CPA run recovered",
+        )
+        self.use_recovered.on_click(self._use_recovered_key)
+        self.target.param.watch(self._sync_round_key, "value")
+        self._sync_round_key()
         self.view = KeyRecoveryView(state)
         super().__init__(state, **params)
+
+    def _sync_round_key(self, event=None) -> None:
+        keyed = KEYED_TARGETS.get(self.target.value)
+        self.round_key.visible = self.use_recovered.visible = keyed is not None
+        if keyed is not None:
+            self.round_key.label = f"Round key {keyed.round_key_name} (hex)"
+
+    def _use_recovered_key(self, event=None) -> None:
+        """Two-stage attacks: take the key the previous run recovered (e.g. K0
+        from DecryptLastRoundHD) as the round key of this one."""
+        recovered = self.report.recovered_bytes if self.report is not None else {}
+        if set(recovered) != set(range(16)):
+            self._show_message(
+                "Run a CPA over all 16 key bytes first; its recovered key becomes the round key.",
+                "warning",
+            )
+            return
+        self.round_key.value = bytes(recovered[b] for b in range(16)).hex()
 
     # kept for tests and notebook users
     @property
@@ -1640,6 +1673,7 @@ class CpaTab(AnalysisTab):
             self.target,
             self.leakage_function,
             self.byte_locations,
+            pn.Row(self.round_key, self.use_recovered),
             self.known_key.row(),
             self.key_guesses,
         ]
@@ -1651,6 +1685,7 @@ class CpaTab(AnalysisTab):
         return [self.data_source.note]
 
     def build_config(self, **common) -> CpaConfig:
+        keyed = self.target.value in KEYED_TARGETS
         return CpaConfig(
             **common,
             data_source=self.data_source.value,
@@ -1659,6 +1694,7 @@ class CpaTab(AnalysisTab):
             byte_locations=tuple(sorted(self.byte_locations.value)),
             known_key=self.known_key.value,
             key_guesses=self.key_guesses.value.strip() or "all",
+            round_key=(self.round_key.value.strip() or None) if keyed else None,
         )
 
     def apply_config(self, config: CpaConfig) -> None:
@@ -1668,6 +1704,7 @@ class CpaTab(AnalysisTab):
         self.data_source.value = config.data_source
         self.known_key.value = config.known_key
         self.key_guesses.value = config.key_guesses
+        self.round_key.value = config.round_key or ""
 
     def run_analysis(self, config, on_progress) -> CpaReport:
         return run_cpa(config, on_progress=on_progress)
@@ -2083,6 +2120,17 @@ class ResyncTab(AnalysisTab):
         self.preview_note = pn.pane.Markdown(margin=(0, 10))
         self.preview_plots = pn.Column(sizing_mode="stretch_width")
         self.last_preview = None
+        self.check_traces = pn.widgets.IntInput(
+            label="Traces to check", value=1000, start=2, width=130,
+            description="The first traces of the trace range are matched to the "
+            "reference window; more traces give a steadier answer.",
+        )
+        self.check_button = pn.widgets.Button(label="Check alignment", width=160, align="end")
+        self.aligned_check_button = pn.widgets.Button(
+            label="Check alignment", width=160, align="end"
+        )
+        self.check_result = pn.Column(sizing_mode="stretch_width")
+        self.last_check = None
         self._output_auto = True
         self._setting_output = False
         super().__init__(state, **params)
@@ -2100,6 +2148,8 @@ class ResyncTab(AnalysisTab):
         self.output_path.param.watch(self._on_output_edited, "value")
         self.output_mode.param.watch(self._on_output_mode, "value")
         self.preview_button.on_click(self._on_preview)
+        self.check_button.on_click(self._on_check)
+        self.aligned_check_button.on_click(self._on_check)
         self.export_button.on_click(self._on_export)
         self.original_button.on_click(self._on_open_original)
         self.export_cancel.on_click(self._on_cancel)
@@ -2108,6 +2158,17 @@ class ResyncTab(AnalysisTab):
             self.aligned_note,
             pn.Row(self.export_path, self.export_button, self.export_cancel,
                    self.original_button, sizing_mode="stretch_width"),
+            pn.Row(
+                self.aligned_check_button,
+                self.check_traces,
+                pn.pane.Markdown(
+                    "measures how well the aligned traces line up, on the window the "
+                    "alignment was made with",
+                    margin=(20, 10, 0, 10),
+                ),
+                sizing_mode="stretch_width",
+            ),
+            self.check_result,
             sizing_mode="stretch_width",
         )
         state.param.watch(self._on_file, "file_path")
@@ -2161,6 +2222,8 @@ class ResyncTab(AnalysisTab):
             return
         self.preview_plots.clear()
         self.preview_note.object = ""
+        self.check_result.clear()
+        self.last_check = None
         if aligned:
             self.aligned_note.object = (
                 f"**This project is an aligned view** of `{self.state.aligned_source}` "
@@ -2209,6 +2272,8 @@ class ResyncTab(AnalysisTab):
         self.export_cancel.disabled = not running
         self.original_button.disabled = running
         self.preview_button.disabled = running
+        self.check_button.disabled = running
+        self.aligned_check_button.disabled = running
 
     def option_widgets(self):
         return [
@@ -2239,6 +2304,17 @@ class ResyncTab(AnalysisTab):
             ),
             self.preview_note,
             self.preview_plots,
+            pn.Row(
+                self.check_button,
+                self.check_traces,
+                pn.pane.Markdown(
+                    "measures whether the traces already line up on the reference "
+                    "window, without changing anything",
+                    margin=(20, 10, 0, 10),
+                ),
+                sizing_mode="stretch_width",
+            ),
+            self.check_result,
         ]
 
     # -- config ---------------------------------------------------------- #
@@ -2325,6 +2401,85 @@ class ResyncTab(AnalysisTab):
             f"Shift (correlation) per trace: {rows}{warning}"
         )
         self.preview_plots[:] = figures
+
+    # -- alignment check -------------------------------------------------- #
+    async def _on_check(self, event=None) -> None:
+        if not self.state.loaded:
+            self._show_message("Open a trace file first.", "danger")
+            return
+        try:
+            if self.state.is_aligned:
+                config = replace(
+                    alignment_check_config(self.state.file_path),
+                    batch_size=self.batch_size.value,
+                )
+            else:
+                config = self.config_from_widgets()
+        except Exception as exc:
+            self._show_message(str(exc), "danger")
+            return
+        count = self.check_traces.value or 1000
+        self.check_result.clear()
+        await self.run_job(
+            "Checking the alignment…",
+            lambda on_progress: check_alignment(config, count, on_progress),
+            self.show_check,
+        )
+
+    def show_check(self, check) -> None:
+        self.last_check = check
+        fraction = check.in_line_fraction
+        verdict = {
+            "in sync": ("✅ **In sync**", "success"),
+            "mostly in sync": ("⚠️ **Mostly in sync**", "warning"),
+            "not in sync": ("❌ **Not in sync**", "danger"),
+        }[check.verdict]
+        jitter = (
+            f"≈ {check.jitter:.2f} samples" if check.jitter <= 1 else "more than 1 sample"
+        )
+        lines = [
+            f"{verdict[0]}: {fraction:.1%} of {check.trace_range.count:,} traces "
+            f"(from trace {check.trace_range.start}) are within ±1 sample of the median "
+            f"shift ({check.median_shift:+.2f}).",
+            f"Spread of shifts {check.spread:.2f} samples (std) · misalignment estimated "
+            f"from the spread across traces {jitter} · median correlation "
+            f"{check.median_score:.2f}",
+        ]
+        if check.verdict == "in sync":
+            lines.append("These traces need no resync on this window.")
+        elif check.verdict == "mostly in sync":
+            lines.append(
+                "Most traces line up but some don't: resync, or drop the outliers "
+                "with *Drop poor matches*."
+            )
+        else:
+            lines.append("Resync these traces (or check the window covers a shared feature).")
+        if check.weak_matches:
+            lines.append(
+                f"⚠️ The median correlation is only {check.median_score:.2f}: the window "
+                "may not be distinctive, so the shifts (and this verdict) are unreliable. "
+                "Try another window or *Refine reference*."
+            )
+        if check.at_search_limit:
+            lines.append(
+                f"⚠️ {check.at_search_limit:,} traces matched at the ±{check.config.max_shift} "
+                "limit; they may be further out than that."
+            )
+        self.message.visible = False
+        offset_fig = histogram_figure(
+            check.residual, "Shift from the median, per trace", "Shift (samples)"
+        )
+        score_fig = histogram_figure(
+            check.scores, "Best-match correlation per trace", "Correlation"
+        )
+        self.check_result[:] = [
+            pn.pane.Alert("  \n".join(lines), alert_type=verdict[1]),
+            pn.Row(
+                pn.pane.Bokeh(offset_fig, sizing_mode="stretch_width"),
+                pn.pane.Bokeh(score_fig, sizing_mode="stretch_width"),
+                sizing_mode="stretch_width",
+            ),
+        ]
 
     # -- running --------------------------------------------------------- #
     def run_analysis(self, config, on_progress) -> ResyncReport:

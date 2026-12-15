@@ -6,7 +6,7 @@ results.
 """
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import h5py
@@ -34,6 +34,7 @@ from scapyter.application.config import (
     SliceConfig,
     SnrConfig,
     TvlaConfig,
+    config_from_json,
 )
 from scapyter.application.key_guesses import KeyGuessSpec
 from scapyter.application.metadata_inspection import check_known_data
@@ -279,7 +280,7 @@ class CpaReport(KeyRecoveryReport):
 
 
 def build_correlation_functions(config: CpaConfig) -> list[CorrelationFunction]:
-    target = TARGETS[config.target]()
+    target = config.build_target()  # keyed targets get config.round_key
     leakage_function = LEAKAGE_FUNCTIONS[config.leakage_function]()
     return [
         CorrelationFunction(
@@ -671,6 +672,158 @@ def preview_resync(config: ResyncConfig, first: int, count: int) -> ResyncPrevie
         after=after[:, show.start : show.end],
         shifts=shifts,
         scores=scores,
+    )
+
+
+# ---------------------------------------------------------------------- #
+# Alignment check
+# ---------------------------------------------------------------------- #
+CHECK_TOLERANCE = 1.0  # samples: a trace within this of the median shift is in sync
+IN_SYNC_FRACTION = 0.95
+MOSTLY_IN_SYNC_FRACTION = 0.80
+WEAK_MATCH_SCORE = 0.5  # median correlation below this: the shifts are unreliable
+
+
+@dataclass(frozen=True)
+class AlignmentCheck:
+    """How well traces already line up, measured without changing them.
+
+    Every checked trace is matched to the reference window by
+    cross-correlation (to a fraction of a sample); if the traces are in sync,
+    they all match at the same shift. ``jitter`` is an independent estimate
+    that needs no reference: misalignment adds spread across traces where
+    the mean trace is steep, var(t) ~ noise + jitter^2 * slope(t)^2, so the
+    fitted factor gives the RMS misalignment. It is accurate to about 10%
+    up to ~1 sample and overestimates beyond, where the mean is smeared.
+    """
+
+    config: ResyncConfig
+    trace_range: Range  # the traces checked
+    shifts: np.ndarray  # float, samples (relative to the reference)
+    scores: np.ndarray  # correlation of each trace's best match
+    jitter: float  # RMS misalignment from the spread across traces, samples
+
+    @property
+    def median_shift(self) -> float:
+        return float(np.median(self.shifts))
+
+    @property
+    def residual(self) -> np.ndarray:
+        """Each trace's shift from the median: how far it is out of line."""
+        return self.shifts - self.median_shift
+
+    @property
+    def spread(self) -> float:
+        """Standard deviation of the shifts (samples)."""
+        return float(np.std(self.shifts))
+
+    @property
+    def in_line_fraction(self) -> float:
+        """Share of traces within ``CHECK_TOLERANCE`` samples of the median."""
+        return float(np.mean(np.abs(self.residual) <= CHECK_TOLERANCE))
+
+    @property
+    def median_score(self) -> float:
+        return float(np.median(self.scores))
+
+    @property
+    def at_search_limit(self) -> int:
+        limit = self.config.max_shift
+        return int(np.sum(np.abs(self.shifts) >= limit - 0.5)) if limit else 0
+
+    @property
+    def weak_matches(self) -> bool:
+        return self.median_score < WEAK_MATCH_SCORE
+
+    @property
+    def verdict(self) -> str:
+        """"in sync", "mostly in sync" or "not in sync"."""
+        fraction = self.in_line_fraction
+        if fraction >= IN_SYNC_FRACTION:
+            return "in sync"
+        if fraction >= MOSTLY_IN_SYNC_FRACTION:
+            return "mostly in sync"
+        return "not in sync"
+
+
+def estimate_jitter(total: np.ndarray, total_sq: np.ndarray, count: int) -> float:
+    """RMS misalignment (samples) from per-sample sums of the traces and of
+    their squares: fit var = a + jitter^2 * slope(mean)^2 over the samples."""
+    if count < 2 or len(total) < 3:
+        return 0.0
+    mean = total / count
+    variance = np.maximum(total_sq / count - mean**2, 0.0)
+    slope_sq = np.gradient(mean) ** 2
+    if np.ptp(slope_sq) == 0:
+        return 0.0
+    design = np.column_stack([np.ones_like(slope_sq), slope_sq])
+    _, factor = np.linalg.lstsq(design, variance, rcond=None)[0]
+    return float(np.sqrt(max(factor, 0.0)))
+
+
+def alignment_check_config(path: str | Path) -> ResyncConfig:
+    """The resync settings an alignment file was made with, pointed at the
+    aligned view itself, to check how well it lines up."""
+    alignment, _ = ResyncAlignment.load(path)
+    if not alignment.config_json:
+        raise ValueError(
+            f"{Path(path).name} does not record its resync settings; open the "
+            "original traces and check with the reference window there."
+        )
+    config = config_from_json(alignment.config_json)
+    # trace numbers of the aligned view count only the kept traces
+    position = int(np.searchsorted(alignment.source_trace, config.reference_trace))
+    found = position < alignment.trace_count and alignment.source_trace[position] == config.reference_trace
+    return replace(
+        config,
+        file_path=str(path),
+        trace_range=None,
+        reference_trace=position if found else 0,
+        output_path="",
+    )
+
+
+def check_alignment(
+    config: ResyncConfig,
+    max_traces: int = 1000,
+    on_progress: ProgressCallback | None = None,
+) -> AlignmentCheck:
+    """Measure how well the first ``max_traces`` traces of ``config``'s
+    trace range line up on its reference window (nothing is written). Works
+    on trace files and on aligned views (alignment files) alike."""
+    if max_traces < 2:
+        raise ValueError("Check at least 2 traces.")
+    config = replace(config, subsample=True)  # measure to a fraction of a sample
+    with open_project_file(config.file_path) as reader:
+        processor = resync_processor(config, reader)
+        search = processor.search_range
+        full = config.resolve_ranges(reader.trace_count, reader.sample_count).trace_range
+        trace_range = Range(full.start, min(full.end, full.start + max_traces))
+        if trace_range.count < 2:
+            raise ValueError("Check at least 2 traces.")
+        _, batches = get_progress_batch(
+            batch_size=config.batch_size,
+            progress_steps=trace_range.count,
+            trace_range=trace_range,
+        )
+        shifts, scores = [], []
+        total = np.zeros(search.count)
+        total_sq = np.zeros(search.count)
+        for batch_range in track(batches, desc="Check", on_progress=on_progress):
+            window = np.asarray(
+                reader.get_batch(batch_range, sample_range=search).traces, dtype=np.float64
+            )
+            batch_shifts, batch_scores = processor.align_window(window)
+            shifts.append(batch_shifts)
+            scores.append(batch_scores)
+            total += window.sum(axis=0)
+            total_sq += (window * window).sum(axis=0)
+    return AlignmentCheck(
+        config=config,
+        trace_range=trace_range,
+        shifts=np.concatenate(shifts).astype(np.float64),
+        scores=np.concatenate(scores),
+        jitter=estimate_jitter(total, total_sq, trace_range.count),
     )
 
 

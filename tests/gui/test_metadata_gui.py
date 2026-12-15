@@ -86,9 +86,10 @@ def test_inspector_without_a_file():
 
 
 def test_target_dropdown_shows_each_operation(custom_file):  # noqa: F811
-    from scapyter.application.config import TARGET_FORMULAS, TARGETS
+    from scapyter.application.config import KEYED_TARGETS, TARGET_FORMULAS, TARGETS
 
-    assert set(TARGET_FORMULAS) == set(TARGETS)  # a new target needs its formula
+    # a new target needs its formula
+    assert set(TARGET_FORMULAS) == set(TARGETS) | set(KEYED_TARGETS)
     app = ScapyterApp(custom_file)
     labels = {value: label for label, value in app.cpa.target.options.items()}
     assert labels["ShiftRowsInvSboxXor"] == "ShiftRowsInvSboxXor: SR(CT) ^ ISB(CT ^ KEY)"
