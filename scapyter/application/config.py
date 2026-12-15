@@ -534,6 +534,40 @@ def default_resync_output(file_path: str | Path, output_mode: str = "alignment")
 
 
 @dataclass(frozen=True)
+class SliceConfig(AnalysisConfig):
+    """Copy part of a trace file to a new trace file.
+
+    Keeps the traces of ``trace_range`` and the samples of ``sample_range``
+    (None: all), every ``step``-th sample, with every metadata field. Raw
+    files stay raw (int16 codes and their scaling); the sample period is
+    multiplied by ``step``. A step above 1 drops samples without filtering:
+    low-pass the traces first (Frequency tab) if they hold frequencies above
+    the new Nyquist frequency.
+
+    output_path: file to write; empty means ``<input>_slice.h5``.
+    """
+
+    ANALYSIS: ClassVar[str] = "slice"
+
+    step: int = 1
+    output_path: str = ""
+
+    def __post_init__(self):
+        super().__post_init__()
+        object.__setattr__(self, "output_path", str(self.output_path or ""))
+        if self.step < 1:
+            raise ValueError("step must be at least 1")
+        if Path(self.resolved_output_path).resolve() == Path(self.file_path).resolve():
+            raise ValueError("output_path must differ from the input trace file")
+
+    @property
+    def resolved_output_path(self) -> str:
+        if self.output_path:
+            return str(Path(self.output_path).expanduser())
+        return str(_derived_output(self.file_path, "slice"))
+
+
+@dataclass(frozen=True)
 class ElasticConfig(AnalysisConfig):
     """Elastic alignment (DTW) of a region of every trace, written to a new
     trace file.
@@ -665,6 +699,10 @@ def default_filter_output(file_path: str | Path) -> Path:
     return _derived_output(file_path, "filtered")
 
 
+def default_slice_output(file_path: str | Path) -> Path:
+    return _derived_output(file_path, "slice")
+
+
 def default_elastic_output(file_path: str | Path) -> Path:
     return _derived_output(file_path, "elastic")
 
@@ -677,6 +715,7 @@ CONFIG_TYPES: dict[str, type[AnalysisConfig]] = {
     SnrConfig.ANALYSIS: SnrConfig,
     FilterConfig.ANALYSIS: FilterConfig,
     ElasticConfig.ANALYSIS: ElasticConfig,
+    SliceConfig.ANALYSIS: SliceConfig,
 }
 
 

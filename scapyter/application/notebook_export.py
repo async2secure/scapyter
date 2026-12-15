@@ -17,6 +17,7 @@ from scapyter.application.config import (
     ElasticConfig,
     FilterConfig,
     ResyncConfig,
+    SliceConfig,
     SnrConfig,
     TvlaConfig,
 )
@@ -228,6 +229,7 @@ _CHOSEN_TARGETS = {
     "chosen_ciphertext": ("ChosenCiphertextDeltaByte", None),
     "chosen_plaintext_round2": ("Round2RegisterDeltaByte", "round_key_0"),
     "chosen_ciphertext_round13": ("Round13RegisterDeltaByte", "round_key_14"),
+    "chosen_ciphertext_round14": ("ChosenCiphertextDeltaByte", None),
 }
 
 
@@ -682,6 +684,68 @@ def filter_notebook(config: FilterConfig) -> nbformat.NotebookNode:
     return new_notebook(cells=cells, metadata=_kernel_metadata())
 
 
+def slice_notebook(config: SliceConfig) -> nbformat.NotebookNode:
+    cells = [
+        new_markdown_cell(
+            _config_markdown("Slice traces into a new trace file", config)
+            + "\n\nRaw files stay raw (int16 codes with their scaling)."
+        ),
+        new_code_cell(
+            "\n".join(
+                [
+                    "import os",
+                    "from pathlib import Path",
+                    "",
+                    "import numpy as np",
+                    "",
+                    "from scapyter.domain.progress_range.progress_range import get_progress_batch",
+                    "from scapyter.domain.value_object import Batch, Range",
+                    "from scapyter.infrastructure.h5.resync_alignment import open_for_export",
+                    "from scapyter.infrastructure.h5.writers.h5_project_file_writer import H5ProjectFileWriter",
+                    "",
+                    "# as stored: raw ADC codes stay raw",
+                    f"reader = open_for_export({config.file_path!r})",
+                    'print(f"{reader.trace_count} traces x {reader.sample_count} samples")',
+                    f"trace_range = {_range_expr(config.trace_range, 'reader.trace_count')}",
+                    f"sample_range = {_range_expr(config.sample_range, 'reader.sample_count')}",
+                    f"step = {config.step}  # keep every step-th sample",
+                    f"output_path = Path({config.resolved_output_path!r})",
+                ]
+            )
+        ),
+        new_code_cell(
+            "\n".join(
+                [
+                    "raw = not reader.as_volts and reader.is_raw",
+                    "interval = reader.horiz_interval",
+                    'partial = output_path.with_name(output_path.name + ".part")',
+                    "partial.unlink(missing_ok=True)",
+                    "writer = H5ProjectFileWriter(",
+                    "    file_path=str(partial),",
+                    "    total_traces=trace_range.count,",
+                    "    scaling=reader.scaling if raw else None,",
+                    "    horiz_interval=None if interval is None else interval * step,",
+                    ")",
+                    "_, batches = get_progress_batch(",
+                    f"    batch_size={config.batch_size},",
+                    "    progress_steps=trace_range.count,",
+                    "    trace_range=trace_range,",
+                    ")",
+                    "for batch_range in batches:",
+                    "    batch = reader.get_batch(batch_range, sample_range=sample_range)",
+                    "    traces = np.ascontiguousarray(batch.traces[:, ::step])",
+                    "    if not raw:",
+                    "        traces = traces.astype(np.float32, copy=False)",
+                    "    writer.save_batch(Batch(batch.indices, traces, batch.metadata))",
+                    "os.replace(partial, output_path)",
+                    'print(f"wrote {trace_range.count} traces x {-(-sample_range.count // step)} samples to {output_path}")',
+                ]
+            )
+        ),
+    ]
+    return new_notebook(cells=cells, metadata=_kernel_metadata())
+
+
 def elastic_notebook(config: ElasticConfig) -> nbformat.NotebookNode:
     refine = []
     if config.refine_iterations:
@@ -803,6 +867,8 @@ def config_to_notebook(config: AnalysisConfig) -> nbformat.NotebookNode:
         return filter_notebook(config)
     if isinstance(config, ElasticConfig):
         return elastic_notebook(config)
+    if isinstance(config, SliceConfig):
+        return slice_notebook(config)
     raise TypeError(f"No notebook export for {type(config).__name__}")
 
 

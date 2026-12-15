@@ -31,6 +31,7 @@ from scapyter.application.config import (
     ElasticConfig,
     FilterConfig,
     ResyncConfig,
+    SliceConfig,
     SnrConfig,
     TvlaConfig,
 )
@@ -851,6 +852,75 @@ def trace_spectrogram(
 
 
 # ---------------------------------------------------------------------- #
+# Slicing
+# ---------------------------------------------------------------------- #
+SLICE_ATTR = "scapyter_slice"  # the SliceConfig JSON, on a sliced file
+
+
+@dataclass(frozen=True)
+class SliceReport:
+    config: SliceConfig
+    trace_range: Range
+    sample_range: Range
+    sample_count: int  # samples per trace in the new file
+    raw: bool  # int16 codes kept
+    output_path: str
+
+    @property
+    def trace_count(self) -> int:
+        return self.trace_range.count
+
+
+def run_slice(
+    config: SliceConfig,
+    on_progress: ProgressCallback | None = None,
+) -> SliceReport:
+    """Write the selected traces and samples to a new trace file."""
+    output = Path(config.resolved_output_path)
+    with open_for_export(config.file_path) as reader:
+        _check_new_output(output, reader, config.file_path)
+        ranges = config.resolve_ranges(reader.trace_count, reader.sample_count)
+        trace_range, sample_range = ranges.trace_range, ranges.sample_range
+        raw = not reader.as_volts and reader.is_raw
+        interval = reader.horiz_interval
+        output.parent.mkdir(parents=True, exist_ok=True)
+        partial = output.with_name(output.name + ".part")
+        partial.unlink(missing_ok=True)
+        try:
+            writer = H5ProjectFileWriter(
+                file_path=str(partial),
+                total_traces=trace_range.count,
+                scaling=reader.scaling if raw else None,
+                horiz_interval=None if interval is None else interval * config.step,
+                time_origin=time_origin_at(reader, sample_range.start),
+            )
+            _, batches = get_progress_batch(
+                batch_size=config.batch_size,
+                progress_steps=trace_range.count,
+                trace_range=trace_range,
+            )
+            for batch_range in track(batches, desc="Slice", on_progress=on_progress):
+                batch = reader.get_batch(batch_range, sample_range=sample_range)
+                traces = np.ascontiguousarray(batch.traces[:, :: config.step])
+                if not raw:
+                    traces = traces.astype(np.float32, copy=False)
+                writer.save_batch(Batch(batch.indices, traces, batch.metadata))
+            with h5py.File(partial, "a") as hf:
+                hf.attrs[SLICE_ATTR] = config.to_json()
+            os.replace(partial, output)
+        finally:
+            partial.unlink(missing_ok=True)
+    return SliceReport(
+        config=config,
+        trace_range=trace_range,
+        sample_range=sample_range,
+        sample_count=-(-sample_range.count // config.step),
+        raw=raw,
+        output_path=str(output),
+    )
+
+
+# ---------------------------------------------------------------------- #
 # Elastic alignment (DTW)
 # ---------------------------------------------------------------------- #
 ELASTIC_ATTR = "scapyter_elastic"  # the ElasticConfig JSON, on an aligned file
@@ -998,6 +1068,8 @@ def estimate_memory(config: AnalysisConfig, trace_count: int, sample_count: int)
         traces = config.resolve_ranges(trace_count, sample_count).trace_range.count
         return estimate_resync(traces, sample_count, config.batch_size)
     samples = config.resolve_ranges(trace_count, sample_count).sample_count
+    if isinstance(config, SliceConfig):
+        return estimate_filter(samples, config.batch_size)  # read, copy, write
     if isinstance(config, ElasticConfig):
         threads = numba.get_num_threads()
         return estimate_elastic(samples, config.band, config.batch_size, threads)

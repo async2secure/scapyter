@@ -127,6 +127,7 @@ def make_chosen_file(path, mode_name, master_key, round_key=None, per_block=150,
         "chosen_ciphertext": range(16),
         "chosen_plaintext_round2": range(4),  # each reaches one full column
         "chosen_ciphertext_round13": (0, 4, 8, 12),  # row 0 of each column
+        "chosen_ciphertext_round14": range(16),
     }[mode_name]
 
     rng = np.random.default_rng(seed)

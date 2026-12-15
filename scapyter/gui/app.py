@@ -41,6 +41,7 @@ from scapyter.application.analysis_runner import (
     FilterReport,
     KeyRecoveryReport,
     ResyncReport,
+    SliceReport,
     SnrReport,
     TvlaReport,
     compute_spectrum,
@@ -55,6 +56,7 @@ from scapyter.application.analysis_runner import (
     run_elastic,
     run_filter,
     run_resync,
+    run_slice,
     run_snr,
     run_tvla,
     trace_spectrogram,
@@ -72,12 +74,14 @@ from scapyter.application.config import (
     FilterConfig,
     RESYNC_PAD_MODES,
     ResyncConfig,
+    SliceConfig,
     SnrConfig,
     TvlaConfig,
     config_from_json,
     default_elastic_output,
     default_filter_output,
     default_resync_output,
+    default_slice_output,
 )
 from scapyter.application.metadata_inspection import (
     describe_columns,
@@ -2402,6 +2406,125 @@ class ResyncTab(AnalysisTab):
 
 
 # ---------------------------------------------------------------------- #
+# Slicing
+# ---------------------------------------------------------------------- #
+class SliceTab(AnalysisTab):
+    """Save the selected traces and samples as a new trace file."""
+
+    analysis_name = "slice"
+    config_type = SliceConfig
+    saves_results = False
+    preview_title = "Traces: drag to select the samples to keep"
+
+    def __init__(self, state: ProjectState, on_output=None, **params):
+        self.on_output = on_output
+        self.step = pn.widgets.IntInput(
+            label="Keep every Nth sample", value=1, start=1, width=170,
+            description="1 keeps every sample. Higher values shrink the file but drop "
+            "samples without filtering: low-pass first (Frequency tab) if the traces "
+            "hold frequencies above the new Nyquist frequency.",
+        )
+        self.output_path = pn.widgets.TextInput(
+            label="New trace file (.h5)", sizing_mode="stretch_width", min_width=300
+        )
+        self.open_output = pn.widgets.Checkbox(label="Open the new file when done", value=False)
+        self.size_note = pn.pane.Markdown(margin=(0, 10))
+        self._keeps_raw = False  # whether the slice of the loaded file stays int16
+        self._output_auto = True
+        self._setting_output = False
+        super().__init__(state, **params)
+        self.run_button.label = "Save slice"
+        self.run_button.width = 140
+        self.preview.select_help = (
+            "**Drag on the plot to select the samples to keep**; drag the band's edges "
+            "to adjust it. Set the traces to keep with First/End trace below."
+        )
+        self.output_path.param.watch(self._on_output_edited, "value")
+        for widget in (self.ranges.trace_start, self.ranges.trace_end,
+                       self.ranges.sample_start, self.ranges.sample_end, self.step):
+            widget.param.watch(self._update_size, "value")
+        state.param.watch(self._on_file, "file_path")
+        self._on_file()
+
+    def _on_output_edited(self, event) -> None:
+        if not self._setting_output:
+            self._output_auto = not event.new.strip()
+
+    def _set_output(self, path: str) -> None:
+        self._setting_output = True
+        try:
+            self.output_path.value = path
+        finally:
+            self._setting_output = False
+
+    def _on_file(self, event=None) -> None:
+        self._keeps_raw = False
+        if self.state.loaded:
+            if self._output_auto:
+                self._set_output(str(default_slice_output(self.state.file_path)))
+            try:
+                with open_for_export(self.state.file_path) as reader:
+                    self._keeps_raw = not reader.as_volts and reader.is_raw
+            except Exception:
+                pass
+        self._update_size()
+
+    def _update_size(self, event=None) -> None:
+        if not self.state.loaded:
+            self.size_note.object = ""
+            return
+        traces = max(0, (self.ranges.trace_end.value or 0) - (self.ranges.trace_start.value or 0))
+        samples = max(0, (self.ranges.sample_end.value or 0) - (self.ranges.sample_start.value or 0))
+        kept = -(-samples // max(self.step.value or 1, 1))
+        per_value = 2 if self._keeps_raw else 4
+        size = memory.format_bytes(traces * kept * per_value)
+        self.size_note.object = (
+            f"New file: **{traces:,} traces × {kept:,} samples** (≈ {size} of traces, plus "
+            "metadata) · " + ("raw int16 codes kept" if per_value == 2 else "float32 volts")
+        )
+
+    def option_widgets(self):
+        return [self.step]
+
+    def extra_sections(self) -> list:
+        return [
+            self.size_note,
+            pn.Row(self.output_path, self.open_output, sizing_mode="stretch_width"),
+        ]
+
+    def build_config(self, **common) -> SliceConfig:
+        return SliceConfig(
+            **common,
+            step=self.step.value or 1,
+            output_path=self.output_path.value.strip(),
+        )
+
+    def apply_config(self, config: SliceConfig) -> None:
+        self.step.value = config.step
+        self._output_auto = not config.output_path
+        self._set_output(config.resolved_output_path)
+
+    def run_analysis(self, config, on_progress) -> SliceReport:
+        return run_slice(config, on_progress=on_progress)
+
+    def show_report(self, report: SliceReport) -> None:
+        size = memory.format_bytes(Path(report.output_path).stat().st_size)
+        step = f", every {report.config.step} samples" if report.config.step > 1 else ""
+        self.results[:] = [
+            pn.pane.Markdown(
+                f"✅ Saved **{report.trace_count:,} traces × {report.sample_count:,} samples** "
+                f"(traces {report.trace_range.start:,}–{report.trace_range.end:,}, samples "
+                f"{report.sample_range.start:,}–{report.sample_range.end:,}{step}) to "
+                f"`{report.output_path}` ({size}, "
+                + ("raw int16" if report.raw else "float32 volts")
+                + "). Open it like any trace file."
+            )
+        ]
+        if self.open_output.value and self.on_output is not None:
+            self.on_output(report.output_path)
+
+
+# ---------------------------------------------------------------------- #
 # Elastic alignment (DTW)
 # ---------------------------------------------------------------------- #
 class ElasticTab(AnalysisTab):
@@ -3217,6 +3340,7 @@ class ScapyterApp(pn.viewable.Viewer):
         self.chosen = ChosenTab(self.state)
         self.resync = ResyncTab(self.state, on_output=self.project.load)
         self.elastic = ElasticTab(self.state, on_output=self.project.load)
+        self.slice = SliceTab(self.state, on_output=self.project.load)
         self.frequency = FrequencyTab(self.state, on_output=self.project.load)
         self.key_schedule = KeyScheduleTab(self.state)
         if file_path:
@@ -3240,6 +3364,7 @@ class ScapyterApp(pn.viewable.Viewer):
                         sizing_mode="stretch_width",
                     ),
                 ),
+                ("Slice", self.slice),
                 (
                     "Resync",
                     pn.Tabs(

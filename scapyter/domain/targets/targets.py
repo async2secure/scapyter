@@ -139,7 +139,48 @@ class SboxInputOutputHammingDistance(Target):
         return state ^ sbox_out
 
 
+def decryption_register_delta(
+    ciphertext: np.ndarray, round_key: np.ndarray, next_round_key: np.ndarray
+) -> np.ndarray:
+    """Hamming-distance value of a hardware AES decryption's state register
+    over its first round, for every byte (shape (..., 16)).
+
+    The register holds R1 = c ^ k_last after the initial AddRoundKey, then
+    R2 = InvMixColumns(InvSubBytes(InvShiftRows(R1)) ^ k_next). Since
+    InvMixColumns is linear::
+
+        Delta = R1 ^ R2
+              = c ^ k_last ^ IMC(<S^-1(c[0] ^ k[0]), S^-1(c[13] ^ k[13]),
+                                  S^-1(c[10] ^ k[10]), S^-1(c[7] ^ k[7])>) ^ IMC(k_next)
+
+    for column 0 (other columns likewise). For AES-256, k_last = K14 and
+    k_next = K13; for AES-128, K10 and K9.
+
+    This is the full model, needing every key byte; the chosen-ciphertext
+    attack uses ``ChosenCiphertextDeltaByte``, the one part of a Delta byte
+    that changes when a single ciphertext byte varies.
+    """
+    ciphertext = np.asarray(ciphertext, dtype=np.uint8)
+    round_key = np.asarray(round_key, dtype=np.uint8)
+    r1 = ciphertext ^ round_key
+    r2 = inverse_mix_columns(INV_SBOX[inverse_shift_rows(r1)]) ^ inverse_mix_columns(
+        np.asarray(next_round_key, dtype=np.uint8)
+    )
+    return r1 ^ r2
+
+
 class ChosenCiphertextDeltaByte(Target):
+    """One byte of the decryption register's Delta (see
+    ``decryption_register_delta``) that depends on key byte
+    ``byte_location``, for chosen ciphertexts varying ``c[byte_location]``.
+
+    Output byte ``output_byte`` of the column that ciphertext byte reaches
+    after InvShiftRows is ``c ^ IMC row term ^ constants``: the constants
+    (the round keys, and the S-box terms of the fixed ciphertext bytes) only
+    flip bits, which the 32 single-bit CPAs of the register attack ignore.
+    Recovers the last round key: K10 of AES-128, K14 of AES-256.
+    """
+
     def __init__(self, output_byte: int) -> None:
         if output_byte not in (0, 1, 2, 3):
             raise ValueError(f"output_byte must be 0..3, not {output_byte}")

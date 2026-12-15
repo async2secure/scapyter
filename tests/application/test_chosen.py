@@ -124,6 +124,7 @@ def test_explicit_groups_attack_only_those_bytes(example_chosen_file):
         ("chosen_ciphertext", FIPS_128, None),
         ("chosen_plaintext_round2", FIPS_128, 0),
         ("chosen_ciphertext_round13", FIPS_256, 14),
+        ("chosen_ciphertext_round14", FIPS_256, None),
     ],
 )
 def test_every_mode_recovers_its_key_on_synthetic_capture(tmp_path, mode_name, master, round_key_round):

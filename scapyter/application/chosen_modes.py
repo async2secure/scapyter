@@ -91,6 +91,16 @@ CHOSEN_MODES: dict[str, ChosenMode] = {
             _expected=lambda master: _round_key(master, 1),
         ),
         ChosenMode(
+            name="chosen_ciphertext_round14",
+            label="Chosen ciphertext, round 14 (AES-256)",
+            data_source=DataSource.CIPHERTEXT,
+            recovers="K14 (last round key)",
+            master_key_length=32,
+            round_key_name=None,
+            _factory=lambda _: ChosenCiphertextDeltaByte,
+            _expected=lambda master: _round_key(master, 14),
+        ),
+        ChosenMode(
             name="chosen_ciphertext_round13",
             label="Chosen ciphertext, round 13 (AES-256, K14 known)",
             data_source=DataSource.CIPHERTEXT,
