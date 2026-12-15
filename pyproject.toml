@@ -7,7 +7,7 @@ name = "scapyter"
 version = "0.1.0"
 description = "Side-channel analysis toolkit"
 readme = "README.md"
-requires-python = ">=3.8"
+requires-python = ">=3.12"
 
 dependencies = [
     "numpy",
