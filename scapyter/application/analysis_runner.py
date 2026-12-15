@@ -85,6 +85,7 @@ from scapyter.domain.value_object import (
 )
 from scapyter.infrastructure.h5.readers.h5_project_file_reader import (
     H5ProjectFileReader,
+    time_origin_at,
 )
 from scapyter.infrastructure.h5.resync_alignment import (
     ResyncAlignment,
@@ -577,6 +578,7 @@ def export_aligned(
             total_traces=reader.trace_count,
             scaling=reader.scaling if not reader.as_volts else None,
             horiz_interval=reader.horiz_interval,
+            time_origin=time_origin_at(reader),
         )
         _, batches = get_progress_batch(
             batch_size=batch_size,
@@ -718,6 +720,7 @@ def run_filter(
                 file_path=str(partial),
                 total_traces=trace_range.count,
                 horiz_interval=reader.horiz_interval,
+                time_origin=time_origin_at(reader, sample_range.start),
             )
             _, batches = get_progress_batch(
                 batch_size=config.batch_size,
@@ -917,6 +920,7 @@ def run_elastic(
                 file_path=str(partial),
                 total_traces=trace_range.count,
                 horiz_interval=reader.horiz_interval,
+                time_origin=time_origin_at(reader, region.start),
             )
             _, batches = get_progress_batch(
                 batch_size=config.batch_size,

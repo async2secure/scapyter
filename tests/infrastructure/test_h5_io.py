@@ -260,3 +260,42 @@ def test_raw_format_without_gain_raises(tmp_path):
 
     with pytest.raises(ValueError, match="vertical_gain"):
         H5ProjectFileReader(str(path))
+
+
+def test_reader_reads_trace_collector_timing(tmp_path, dataset):
+    from scapyter.infrastructure.h5.readers.h5_project_file_reader import time_origin_at
+
+    path = tmp_path / "project.h5"
+    writer = H5ProjectFileWriter(str(path), 10)
+    write_in_batches(writer, dataset["traces"], dataset["metadata"], 10)
+    with h5py.File(path, "a") as hf:
+        hf.attrs["sample_interval_s"] = 4e-9  # no horiz_interval: the fallback
+        hf.attrs["trigger_offset_s"] = -1e-6
+    with H5ProjectFileReader(str(path)) as reader:
+        assert reader.horiz_interval == pytest.approx(4e-9)
+        assert reader.time_origin == pytest.approx(-1e-6)
+        assert time_origin_at(reader, 100) == pytest.approx(-1e-6 + 400e-9)
+
+
+def test_nan_trigger_offset_means_unknown(tmp_path, dataset):
+    path = tmp_path / "project.h5"
+    writer = H5ProjectFileWriter(str(path), 10, horiz_interval=1e-9)
+    write_in_batches(writer, dataset["traces"], dataset["metadata"], 10)
+    with h5py.File(path, "a") as hf:
+        hf.attrs["trigger_offset_s"] = np.nan
+    with H5ProjectFileReader(str(path)) as reader:
+        assert reader.time_origin is None
+
+
+def test_write_time_axis_sets_and_removes(tmp_path, dataset):
+    from scapyter.infrastructure.h5.writers.h5_project_file_writer import write_time_axis
+
+    path = tmp_path / "project.h5"
+    writer = H5ProjectFileWriter(str(path), 10, time_origin=-2e-6)
+    write_in_batches(writer, dataset["traces"], dataset["metadata"], 10)
+    with H5ProjectFileReader(str(path)) as reader:
+        assert reader.time_origin == pytest.approx(-2e-6)
+    write_time_axis(str(path), 1e-9, None)
+    with H5ProjectFileReader(str(path)) as reader:
+        assert reader.horiz_interval == pytest.approx(1e-9)
+        assert reader.time_origin is None

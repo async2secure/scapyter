@@ -6,7 +6,12 @@ import numpy as np
 
 from scapyter.domain.repository.project_file_reader import ProjectFileReader
 from scapyter.domain.value_object import Range, Batch
-from scapyter.infrastructure.h5.trace_scaling import HORIZ_INTERVAL_ATTR, TraceScaling
+from scapyter.infrastructure.h5.trace_scaling import (
+    HORIZ_INTERVAL_ATTR,
+    SAMPLE_INTERVAL_FALLBACK_ATTRS,
+    TIME_ORIGIN_ATTR,
+    TraceScaling,
+)
 
 
 class H5ProjectFileReader(ProjectFileReader):
@@ -136,8 +141,16 @@ class H5ProjectFileReader(ProjectFileReader):
     @property
     def horiz_interval(self) -> float | None:
         """Sample period in seconds, if the file records it."""
-        value = self._hf.attrs.get(HORIZ_INTERVAL_ATTR)
-        return None if value is None else float(value)
+        for name in (HORIZ_INTERVAL_ATTR, *SAMPLE_INTERVAL_FALLBACK_ATTRS):
+            value = _finite(self._hf.attrs.get(name))
+            if value is not None and value > 0:
+                return value
+        return None
+
+    @property
+    def time_origin(self) -> float | None:
+        """Time of sample 0 relative to the trigger in seconds, if recorded."""
+        return _finite(self._hf.attrs.get(TIME_ORIGIN_ATTR))
 
     @property
     def trace_count(self) -> int:
@@ -155,3 +168,22 @@ class H5ProjectFileReader(ProjectFileReader):
 
     def __exit__(self, *args):
         self.close()
+
+
+def _finite(value) -> float | None:
+    """A float attribute, or None when it is missing, NaN or not a number."""
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return None
+    return value if np.isfinite(value) else None
+
+
+def time_origin_at(reader, sample_start: int = 0) -> float | None:
+    """Time origin of a file holding ``reader``'s samples from ``sample_start``
+    on: the time of that sample relative to the trigger, if known."""
+    origin = getattr(reader, "time_origin", None)
+    interval = reader.horiz_interval
+    if origin is None or interval is None:
+        return None
+    return origin + sample_start * interval

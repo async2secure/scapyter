@@ -106,12 +106,14 @@ from scapyter.gui.plotting import (
     tvla_figure,
 )
 from scapyter.gui.recent_files import add_recent, load_recent
+from scapyter.gui.time_axis import TimeAxis, format_time, parse_time
 from scapyter.gui.trace_source import FileTraceSource
 from scapyter.infrastructure.h5.resync_alignment import (
     ResyncedReader,
     open_for_export,
     open_project_file,
 )
+from scapyter.infrastructure.h5.writers.h5_project_file_writer import write_time_axis
 
 MAX_VIEW_TRACES = 200
 # Previews up to this many values (traces x samples) are read into memory;
@@ -130,7 +132,13 @@ class ProjectState(param.Parameterized):
     metadata_fields = param.List(default=[])
     metadata_layouts = param.Dict(default={})  # name -> FieldLayout (no values read)
     is_raw = param.Boolean(default=False)
+    # Sample period (s) and time of sample 0 relative to the trigger (s), as
+    # used for plotting: read from the file, or entered by the user.
     horiz_interval = param.Number(default=None, allow_None=True)
+    time_origin = param.Number(default=None, allow_None=True)
+    # what the file itself records, to tell entered values from recorded ones
+    file_horiz_interval = param.Number(default=None, allow_None=True)
+    file_time_origin = param.Number(default=None, allow_None=True)
     # set when file_path is a resync alignment file: the trace file it
     # aligns, and a one-line summary of the alignment
     aligned_source = param.String(default="")
@@ -155,6 +163,9 @@ class ProjectState(param.Parameterized):
                 metadata_layouts={name: field_layout(reader, name) for name in fields},
                 is_raw=reader.is_raw,
                 horiz_interval=reader.horiz_interval,
+                time_origin=getattr(reader, "time_origin", None),
+                file_horiz_interval=reader.horiz_interval,
+                file_time_origin=getattr(reader, "time_origin", None),
                 aligned_source="",
                 alignment_summary="",
             )
@@ -163,6 +174,30 @@ class ProjectState(param.Parameterized):
                 info["alignment_summary"] = alignment_summary(reader)
         # file_path last, so watchers see the other values already updated
         self.param.update(**info, file_path=file_path)
+
+    def time_axis(self) -> TimeAxis | None:
+        """Sample numbers as time, or None when the sample period is unknown."""
+        return TimeAxis.from_file(self.horiz_interval, self.time_origin)
+
+    @property
+    def timing_edited(self) -> bool:
+        """True when the timing differs from what the file records."""
+        return (self.horiz_interval, self.time_origin) != (
+            self.file_horiz_interval,
+            self.file_time_origin,
+        )
+
+    def save_timing(self) -> None:
+        """Record the current sample period and time origin in the file."""
+        _require_file(self)
+        if self.is_aligned:
+            raise ValueError(
+                "This is an aligned view; open the original traces to save their timing."
+            )
+        write_time_axis(self.file_path, self.horiz_interval, self.time_origin)
+        self.param.update(
+            file_horiz_interval=self.horiz_interval, file_time_origin=self.time_origin
+        )
 
     def stored_key(self) -> bytes | None:
         """The ``key`` metadata of the first trace, if the file records it."""
@@ -181,8 +216,9 @@ class ProjectState(param.Parameterized):
             "metadata: " + (", ".join(f"`{f}`" for f in self.metadata_fields) or "none"),
             "raw int16 → volts" if self.is_raw else "float traces",
         ]
-        if self.horiz_interval:
-            parts.append(f"sample period {self.horiz_interval:g} s")
+        time_axis = self.time_axis()
+        if time_axis is not None:
+            parts.append(time_axis.describe() + (" (entered)" if self.timing_edited else ""))
         text = " · ".join(parts)
         if self.is_aligned:
             text += (
@@ -329,6 +365,36 @@ class ProjectPanel(pn.viewable.Viewer):
         self.open_original.on_click(lambda event: self.load(self.state.aligned_source))
         self.error = pn.pane.Alert(alert_type="danger", visible=False, sizing_mode="stretch_width")
 
+        # Timing: shown in time on the plots when the sample rate is known
+        self.sample_rate = pn.widgets.FloatInput(
+            label="Sample rate (MS/s)", value=None, start=0, placeholder="unknown", width=150,
+            description="Samples per second, in millions. Plots then show time instead of sample numbers.",
+        )
+        self.first_sample = pn.widgets.TextInput(
+            label="First sample at", placeholder="e.g. -98 ms", width=150,
+            description=(
+                "Time of the first sample relative to the trigger, as the scope shows it "
+                "(e.g. -98 ms, -2.5 us). Empty: times count from the first sample."
+            ),
+        )
+        self.save_timing = pn.widgets.Button(
+            label="Save timing to file", width=160, align="end", visible=False
+        )
+        self.revert_timing = pn.widgets.Button(
+            label="Revert", width=80, align="end", visible=False
+        )
+        self.timing_note = pn.pane.Markdown("", margin=(0, 10), align="end")
+        self._syncing_timing = False
+        self.sample_rate.param.watch(self._on_timing_edited, "value")
+        self.first_sample.param.watch(self._on_timing_edited, "value")
+        self.save_timing.on_click(self._on_save_timing)
+        self.revert_timing.on_click(self._on_revert_timing)
+        state.param.watch(
+            self._on_state_timing,
+            ["horiz_interval", "time_origin", "file_horiz_interval", "file_time_origin"],
+        )
+        self._on_state_timing()
+
         self.load_button.on_click(self._on_load)
         self.path_input.param.watch(self._on_load, "enter_pressed")
         self.browse_button.on_click(self._toggle_browser)
@@ -355,8 +421,71 @@ class ProjectPanel(pn.viewable.Viewer):
         self.path_input.value = self.state.file_path
         self.info.object = self.state.describe()
         self.open_original.visible = self.state.is_aligned
+        self._on_state_timing()  # also when the new file has the same timing
         self.browser_panel.visible = False
         self._refresh_recent(add_recent(self.state.file_path))
+
+    # -- timing -------------------------------------------------------- #
+    def _on_state_timing(self, *events) -> None:
+        """Show the state's timing in the widgets (without echoing back)."""
+        state = self.state
+        self._syncing_timing = True
+        try:
+            interval = state.horiz_interval
+            self.sample_rate.value = round(1e-6 / interval, 9) if interval else None
+            origin = state.time_origin
+            if origin is None:
+                self.first_sample.value = ""
+            elif parse_time_or_none(self.first_sample.value) != origin:
+                self.first_sample.value = format_time(origin)
+        finally:
+            self._syncing_timing = False
+        edited = state.loaded and state.timing_edited
+        self.save_timing.visible = edited and not state.is_aligned
+        self.revert_timing.visible = edited
+        if not state.loaded:
+            note = ""
+        elif state.time_axis() is None:
+            note = "Plots show sample numbers: enter the sample rate to show time."
+        elif edited:
+            note = "Entered timing is used for this session only until saved."
+        else:
+            note = ""
+        self.timing_note.object = note
+        self.info.object = state.describe()
+
+    def _on_timing_edited(self, event=None) -> None:
+        if self._syncing_timing:
+            return
+        try:
+            rate = self.sample_rate.value
+            if rate is not None and not rate > 0:
+                raise ValueError("The sample rate must be above 0 MS/s.")
+            origin = parse_time(self.first_sample.value)
+        except ValueError as exc:
+            self.error.object = str(exc)
+            self.error.visible = True
+            return
+        self.error.visible = False
+        self.state.param.update(
+            horiz_interval=1e-6 / rate if rate else None, time_origin=origin
+        )
+
+    def _on_save_timing(self, event=None) -> None:
+        try:
+            self.state.save_timing()
+        except Exception as exc:
+            self.error.object = f"Could not save the timing: {exc}"
+            self.error.visible = True
+            return
+        self.error.visible = False
+
+    def _on_revert_timing(self, event=None) -> None:
+        self.error.visible = False
+        self.state.param.update(
+            horiz_interval=self.state.file_horiz_interval,
+            time_origin=self.state.file_time_origin,
+        )
 
     def _refresh_recent(self, paths: list[str]) -> None:
         self._updating_recent = True
@@ -392,9 +521,24 @@ class ProjectPanel(pn.viewable.Viewer):
             ),
             self.browser_panel,
             pn.Row(self.info, self.open_original, sizing_mode="stretch_width"),
+            pn.Row(
+                self.sample_rate,
+                self.first_sample,
+                self.save_timing,
+                self.revert_timing,
+                self.timing_note,
+                sizing_mode="stretch_width",
+            ),
             self.error,
             sizing_mode="stretch_width",
         )
+
+
+def parse_time_or_none(text: str) -> float | None:
+    try:
+        return parse_time(text)
+    except ValueError:
+        return None
 
 
 def _short_path(path: str, keep: int = 2) -> str:
@@ -755,6 +899,8 @@ class TracePreview(pn.viewable.Viewer):
             select.sample_end.param.watch(self._on_boxes, "value")
         # Show the first traces as soon as a file is loaded
         state.param.watch(self._on_plot, "file_path")
+        # Entering a sample rate or trigger time relabels the time axis
+        state.param.watch(self._on_timing, ["horiz_interval", "time_origin"])
         if state.loaded:
             self._on_plot()
 
@@ -825,6 +971,7 @@ class TracePreview(pn.viewable.Viewer):
             show_mean=self.show_mean.value,
             y_label=y_label,
             height=500 if self.select is None else 380,
+            time_axis=self.state.time_axis(),
         )
         self.selector = None
         if self.select is not None:
@@ -832,6 +979,10 @@ class TracePreview(pn.viewable.Viewer):
             self.selector = RangeSelector(fig, self.lines.renderer, start, end)
             self.selector.on_change(self._on_band)
         self.plot.object = fig
+
+    def _on_timing(self, *events) -> None:
+        if self.state.loaded:
+            self._redraw()
 
     # -- selection ------------------------------------------------------- #
     def _selected_samples(self) -> tuple[int, int]:
@@ -1343,14 +1494,20 @@ class TvlaTab(AnalysisTab):
             f"{verdict} · max |t| = {report.max_abs_t:.2f} · threshold ±{report.config.threshold} · "
             f"traces {result.trace_start}–{result.trace_end}"
         )
-        fig, _ = tvla_figure(result.t_scores, result.sample_start, report.config.threshold)
+        fig, _ = tvla_figure(
+            result.t_scores,
+            result.sample_start,
+            report.config.threshold,
+            time_axis=self.state.time_axis(),
+        )
         self.results[:] = [summary, pn.pane.Bokeh(fig, sizing_mode="stretch_width")]
 
 
 class KeyRecoveryView:
     """Recovered key, rank table and per-byte plots for CPA-style reports."""
 
-    def __init__(self):
+    def __init__(self, state: ProjectState | None = None):
+        self.state = state
         self.byte_select = pn.widgets.Select(label="Show byte", options=[], width=120)
         self.detail = pn.Column(sizing_mode="stretch_width")
         self.report: KeyRecoveryReport | None = None
@@ -1387,6 +1544,7 @@ class KeyRecoveryView:
             report.sample_start,
             best_key=best,
             known_key=known,
+            time_axis=self.state.time_axis() if self.state is not None else None,
         )
         corr_fig.title.text = f"{report.score_label} vs sample"
         corr_fig.yaxis.axis_label = report.score_label
@@ -1459,7 +1617,7 @@ class CpaTab(AnalysisTab):
         self.data_source = KnownDataInput(state, self.target, self.byte_locations)
         self.known_key = KeyInput(state, "Known key (hex)")
         self.key_guesses = key_guess_input()
-        self.view = KeyRecoveryView()
+        self.view = KeyRecoveryView(state)
         super().__init__(state, **params)
 
     # kept for tests and notebook users
@@ -1619,7 +1777,11 @@ class SnrTab(AnalysisTab):
             return
         floor = max(report.noise_floor(b) for b in report.snr)
         fig, _ = snr_figure(
-            report.snr, report.sample_start, highlight=self.highlight.value, noise_floor=floor
+            report.snr,
+            report.sample_start,
+            highlight=self.highlight.value,
+            noise_floor=floor,
+            time_axis=self.state.time_axis(),
         )
         self.plot[:] = [pn.pane.Bokeh(fig, sizing_mode="stretch_width")]
 
@@ -1670,7 +1832,7 @@ class ChosenTab(AnalysisTab):
         self.add_button = pn.widgets.Button(label="Add group", width=110)
         self.remove_button = pn.widgets.Button(label="Remove selected", width=140)
         self.groups_note = pn.pane.Markdown(margin=(0, 10))
-        self.view = KeyRecoveryView()
+        self.view = KeyRecoveryView(state)
         self._groups_auto = True
         self._setting_groups = False
         super().__init__(state, **params)
@@ -2134,7 +2296,12 @@ class ResyncTab(AnalysisTab):
         figures = []
         for title, data in (("Before", preview.before), ("After", preview.after)):
             fig, _ = trace_figure(
-                data, preview.indices, preview.sample_start, y_label=y_label, height=300
+                data,
+                preview.indices,
+                preview.sample_start,
+                y_label=y_label,
+                height=300,
+                time_axis=self.state.time_axis(),
             )
             fig.title.text = f"{title}: {len(preview.indices)} traces around the search range"
             figures.append(pn.pane.Bokeh(fig, sizing_mode="stretch_width"))
@@ -2396,7 +2563,14 @@ class ElasticTab(AnalysisTab):
         y_label = "Volts" if self.state.is_raw else "Amplitude"
         figures = []
         for title, data in (("Before", preview.before), ("After", preview.after.warped)):
-            fig, _ = trace_figure(data, preview.indices, preview.sample_start, y_label=y_label, height=300)
+            fig, _ = trace_figure(
+                data,
+                preview.indices,
+                preview.sample_start,
+                y_label=y_label,
+                height=300,
+                time_axis=self.state.time_axis(),
+            )
             fig.title.text = f"{title}: traces {preview.indices[0]}–{preview.indices[-1]}"
             figures.append(pn.pane.Bokeh(fig, sizing_mode="stretch_width"))
         result = preview.after
@@ -2555,6 +2729,7 @@ class FrequencyTab(AnalysisTab):
             widget.param.watch(self._on_filter_changed, "value")
         self.sample_rate.param.watch(self._on_rate_changed, "value")
         state.param.watch(self._on_file, "file_path")
+        state.param.watch(self._on_interval, "horiz_interval")
         self._default_cutoffs()
         self._on_file()
         self._on_filter_changed()
@@ -2602,6 +2777,14 @@ class FrequencyTab(AnalysisTab):
             self.output_path.value = path
         finally:
             self._setting_output = False
+
+    def _on_interval(self, event=None) -> None:
+        """A sample rate entered for the file is this tab's rate too."""
+        if self.state.loaded:
+            interval = self.state.horiz_interval
+            rate = round(1e-6 / interval, 9) if interval else 0.0
+            if rate != self.sample_rate.value:
+                self.sample_rate.value = rate
 
     def _on_file(self, event=None) -> None:
         self.spectrum_plot.clear()
@@ -2812,7 +2995,7 @@ class FrequencyTab(AnalysisTab):
         title = f"Spectrogram of trace {result.trace_index}" + (" (filtered)" if spec else "")
         fig = spectrogram_figure(
             result.freqs, result.samples, to_db(result.power),
-            sample_rate=self.rate_hz, title=title,
+            sample_rate=self.rate_hz, title=title, time_axis=self.state.time_axis(),
         )
         self.spectrogram_plot[:] = [pn.pane.Bokeh(fig, sizing_mode="stretch_width")]
 
@@ -2831,7 +3014,14 @@ class FrequencyTab(AnalysisTab):
         y_label = "Volts" if self.state.is_raw else "Amplitude"
         figures = []
         for title, data in (("Before", preview.before), ("After", preview.after)):
-            fig, _ = trace_figure(data, preview.indices, preview.sample_start, y_label=y_label, height=300)
+            fig, _ = trace_figure(
+                data,
+                preview.indices,
+                preview.sample_start,
+                y_label=y_label,
+                height=300,
+                time_axis=self.state.time_axis(),
+            )
             fig.title.text = f"{title}: traces {preview.indices[0]}–{preview.indices[-1]}"
             figures.append(pn.pane.Bokeh(fig, sizing_mode="stretch_width"))
         self.filter_preview_plots[:] = figures

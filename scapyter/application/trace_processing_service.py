@@ -2,7 +2,10 @@ from tqdm import tqdm
 
 from scapyter.domain.signal_processing.trace_processor import TraceProcessor
 from scapyter.domain.value_object import Range, RangeParameters
-from scapyter.infrastructure.h5.readers.h5_project_file_reader import H5ProjectFileReader
+from scapyter.infrastructure.h5.readers.h5_project_file_reader import (
+    H5ProjectFileReader,
+    time_origin_at,
+)
 from scapyter.infrastructure.h5.writers.h5_project_file_writer import H5ProjectFileWriter
 
 
@@ -57,6 +60,9 @@ class TraceProcessingService:
                 file_path=self.output_path,
                 total_traces=output_shape[0],
                 horiz_interval=reader.horiz_interval if keeps_time_axis else None,
+                time_origin=(
+                    time_origin_at(reader, sample_range.start) if keeps_time_axis else None
+                ),
             )
 
             for start in tqdm(

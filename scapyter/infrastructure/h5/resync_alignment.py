@@ -225,6 +225,10 @@ class ResyncedReader(ProjectFileReader):
     def horiz_interval(self) -> float | None:
         return self.source.horiz_interval
 
+    @property
+    def time_origin(self) -> float | None:
+        return self.source.time_origin
+
     def _rows(self, trace_range: Range) -> np.ndarray:
         if trace_range.start < 0 or trace_range.end > self.trace_count or trace_range.start > trace_range.end:
             raise ValueError(

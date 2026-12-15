@@ -17,6 +17,10 @@ from bokeh.models import (
     BoxSelectTool,
     ColorBar,
     ColumnDataSource,
+    CustomJS,
+    CustomJSHover,
+    CustomJSTicker,
+    CustomJSTickFormatter,
     HoverTool,
     LinearAxis,
     LinearColorMapper,
@@ -25,6 +29,8 @@ from bokeh.models import (
 )
 from bokeh.palettes import Category10_10, Viridis256
 from bokeh.plotting import figure
+
+from scapyter.gui.time_axis import DIVISIONS, TimeAxis, division, format_time
 
 DEFAULT_MAX_POINTS = 2000
 MIN_VISIBLE_SAMPLES = 20  # zoom limit: never narrower than this many samples
@@ -219,7 +225,143 @@ class ZoomableLines:
         return sum(len(v) for v in self.source.data["xs"])
 
 
-def _base_figure(title: str, x0: int, x1: int, y_range, y_label: str, height: int):
+# ---------------------------------------------------------------------- #
+# Time axis: x stays in samples, ticks and labels are oscilloscope time
+# ---------------------------------------------------------------------- #
+# Shared JS helpers. Times are seconds; ``dt`` is the sample period and
+# ``origin`` the time of sample 0. They mirror scapyter.gui.time_axis.
+_TIME_JS = """
+const UNITS = [[1, "s"], [1e-3, "ms"], [1e-6, "µs"], [1e-9, "ns"], [1e-12, "ps"]];
+function division(span) {
+  span = Math.abs(span);
+  if (!(span > 0) || !isFinite(span)) return 0;
+  const raw = span / divisions;
+  const mag = Math.pow(10, Math.floor(Math.log10(raw)));
+  for (const m of [1, 2, 5, 10]) {
+    if (raw <= m * mag * (1 + 1e-9)) return m * mag;
+  }
+  return 10 * mag;
+}
+function unit(seconds) {
+  seconds = Math.abs(seconds);
+  for (const u of UNITS) {
+    if (seconds >= u[0] * (1 - 1e-9)) return u;
+  }
+  return UNITS[UNITS.length - 1];
+}
+function fmt(seconds, step, scale_from) {
+  const u = unit(scale_from === undefined ? (seconds || step) : scale_from);
+  let text;
+  if (step) {
+    const decimals = Math.max(0, Math.ceil(-Math.log10(step / u[0]) - 1e-9));
+    text = (seconds / u[0]).toFixed(decimals);
+  } else {
+    text = String(Number((seconds / u[0]).toPrecision(6)));
+  }
+  if (Number(text) === 0) text = text.replace("-", "");
+  return text + " " + u[1];
+}
+"""
+
+# One tick per division, counted from the first sample (sample 0 of the file)
+_TICKS_JS = _TIME_JS + """
+const lo = Math.min(cb_data.start, cb_data.end), hi = Math.max(cb_data.start, cb_data.end);
+const step = division((hi - lo) * dt);
+if (!step) return [];
+const ticks = [];
+const k0 = Math.ceil(lo * dt / step - 1e-6), k1 = Math.floor(hi * dt / step + 1e-6);
+for (let k = k0; k <= k1 && ticks.length < 1000; k++) ticks.push(k * step / dt);
+return ticks;
+"""
+
+_MINOR_TICKS_JS = """
+const major = cb_data.major_ticks;
+if (major.length < 2) return [];
+const sub = (major[1] - major[0]) / 5;
+const lo = Math.min(cb_data.start, cb_data.end), hi = Math.max(cb_data.start, cb_data.end);
+const ticks = [];
+const k0 = Math.ceil((lo - major[0]) / sub - 1e-6), k1 = Math.floor((hi - major[0]) / sub + 1e-6);
+for (let k = k0; k <= k1 && ticks.length < 5000; k++) ticks.push(major[0] + k * sub);
+return ticks;
+"""
+
+_TICK_LABEL_JS = _TIME_JS + """
+const step = ticks.length > 1 ? Math.abs(ticks[1] - ticks[0]) * dt : 0;
+let largest = 0;
+for (const t of ticks) largest = Math.max(largest, Math.abs(origin + t * dt));
+return fmt(origin + tick * dt, step, largest || step);
+"""
+
+_AXIS_LABEL_JS = _TIME_JS + """
+const step = division((range.end - range.start) * dt);
+axis.axis_label = step ? label + " · " + fmt(step) + "/div" : label;
+"""
+
+_HOVER_JS = _TIME_JS + """
+return fmt(origin + value * dt);
+"""
+
+
+def time_axis_label(time_axis: TimeAxis, x0: float, x1: float) -> str:
+    step = division((x1 - x0) * time_axis.interval)
+    return f"{time_axis.label} · {format_time(step)}/div" if step else time_axis.label
+
+
+def time_hover(time_axis: TimeAxis) -> CustomJSHover:
+    """Formatter for ``$x`` in a tooltip: the hovered sample as time."""
+    return CustomJSHover(
+        code=_HOVER_JS,
+        args=dict(dt=time_axis.interval, origin=time_axis.origin, divisions=DIVISIONS),
+    )
+
+
+def apply_time_axis(fig, time_axis: TimeAxis | None) -> None:
+    """Label the x axis (sample numbers) in time, like an oscilloscope.
+
+    Ticks are one division apart (a 1-2-5 time/div for about ten divisions
+    across the visible window) counted from the first sample, so a record
+    starting 98 ms before the trigger reads -98 ms, -88 ms, … at 10 ms/div.
+    The axis label shows the current time/div. A dashed line marks the
+    trigger when the file says where it is.
+    """
+    if time_axis is None:
+        return
+    args = dict(dt=time_axis.interval, origin=time_axis.origin, divisions=DIVISIONS)
+    axis = fig.xaxis[0]
+    axis.ticker = CustomJSTicker(major_code=_TICKS_JS, minor_code=_MINOR_TICKS_JS, args=args)
+    axis.formatter = CustomJSTickFormatter(code=_TICK_LABEL_JS, args=args)
+    x_range = fig.x_range
+    axis.axis_label = time_axis_label(time_axis, x_range.start, x_range.end)
+    relabel = CustomJS(
+        code=_AXIS_LABEL_JS,
+        args=dict(args, axis=axis, range=x_range, label=time_axis.label),
+    )
+    x_range.js_on_change("start", relabel)
+    x_range.js_on_change("end", relabel)
+
+    trigger = time_axis.trigger_sample
+    bounds = x_range.bounds or (x_range.start, x_range.end)
+    if trigger is not None and min(bounds) <= trigger <= max(bounds):
+        fig.add_layout(
+            Span(
+                location=trigger,
+                dimension="height",
+                line_color="#555555",
+                line_dash="dashed",
+                line_alpha=0.7,
+            )
+        )
+
+
+def _base_figure(
+    title: str,
+    x0: int,
+    x1: int,
+    y_range,
+    y_label: str,
+    height: int,
+    time_axis: TimeAxis | None = None,
+):
     fig = figure(
         title=title,
         height=height,
@@ -238,6 +380,7 @@ def _base_figure(title: str, x0: int, x1: int, y_range, y_label: str, height: in
     fig.toolbar.logo = None
     # sample numbers as plain integers (25,000,000 rather than 2.5e+7)
     fig.xaxis.formatter = BasicTickFormatter(use_scientific=False)
+    apply_time_axis(fig, time_axis)
     return fig
 
 
@@ -253,6 +396,7 @@ def trace_figure(
     show_mean: bool = False,
     y_label: str = "Amplitude",
     height: int = 500,
+    time_axis: TimeAxis | None = None,
 ):
     """Overlay or stack traces to inspect noise and misalignment.
 
@@ -313,7 +457,9 @@ def trace_figure(
         source = _FirstLines(source, n_traces)
 
     title = f"{n_traces} traces ({mode})"
-    fig = _base_figure(title, source.x_start, source.x_end, y_range, y_label, height)
+    fig = _base_figure(
+        title, source.x_start, source.x_end, y_range, y_label, height, time_axis
+    )
 
     lines = ZoomableLines(
         fig,
@@ -324,10 +470,16 @@ def trace_figure(
         labels=line_labels,
         transform=transform,
     )
+    tooltips = [("", "@label"), ("sample", "$x{0}")]
+    formatters = {}
+    if time_axis is not None:
+        tooltips.append(("time", "$x{custom}"))
+        formatters["$x"] = time_hover(time_axis)
     fig.add_tools(
         HoverTool(
             renderers=[lines.renderer],
-            tooltips=[("", "@label"), ("sample", "$x{0}")],
+            tooltips=tooltips,
+            formatters=formatters,
             line_policy="nearest",
         )
     )
@@ -354,7 +506,13 @@ class _FirstLines:
         return x, y[: self.n_lines]
 
 
-def tvla_figure(t_scores: np.ndarray, sample_start: int, threshold: float, height: int = 400):
+def tvla_figure(
+    t_scores: np.ndarray,
+    sample_start: int,
+    threshold: float,
+    height: int = 400,
+    time_axis: TimeAxis | None = None,
+):
     t_scores = np.asarray(t_scores, dtype=np.float64)
     lo, hi = _padded_range(np.concatenate([t_scores, [threshold, -threshold]]))
     fig = _base_figure(
@@ -364,6 +522,7 @@ def tvla_figure(t_scores: np.ndarray, sample_start: int, threshold: float, heigh
         (lo, hi),
         "t-score",
         height,
+        time_axis,
     )
     lines = ZoomableLines(fig, t_scores, sample_start, colors="#1f77b4", labels=["t"])
     for level in (threshold, -threshold):
@@ -381,6 +540,7 @@ def snr_figure(
     highlight: int | None = None,
     noise_floor: float | None = None,
     height: int = 400,
+    time_axis: TimeAxis | None = None,
 ):
     """SNR vs sample for every byte; ``highlight`` drawn on top in red."""
     bytes_ = [b for b in snr if b != highlight] + ([highlight] if highlight in snr else [])
@@ -395,6 +555,7 @@ def snr_figure(
         (0.0, 1.05 * top if top > 0 else 1.0),
         "SNR",
         height,
+        time_axis,
     )
     highlighted = [b == highlight for b in bytes_]
     lines = ZoomableLines(
@@ -424,6 +585,7 @@ def correlation_figure(
     best_key: int,
     known_key: int | None = None,
     height: int = 400,
+    time_axis: TimeAxis | None = None,
 ):
     """Correlation vs sample for every key guess, best/known guesses on top."""
     candidates = list(key_candidates)
@@ -450,6 +612,7 @@ def correlation_figure(
         _padded_range(ys),
         "Correlation",
         height,
+        time_axis,
     )
     lines = ZoomableLines(
         fig,
@@ -769,6 +932,7 @@ def spectrogram_figure(
     title: str = "Spectrogram",
     height: int = 380,
     max_rows: int = 512,
+    time_axis: TimeAxis | None = None,
 ):
     """Power (dB) over time (samples) and frequency, as an image."""
     scale, unit = frequency_unit(sample_rate)
@@ -797,6 +961,7 @@ def spectrogram_figure(
     )
     fig.toolbar.logo = None
     fig.xaxis.formatter = BasicTickFormatter(use_scientific=False)
+    apply_time_axis(fig, time_axis)
     fig.image(image=[image], x=x0, y=0, dw=x1 - x0, dh=f1, color_mapper=mapper)
     fig.add_layout(ColorBar(color_mapper=mapper, title="dB", width=10), "right")
     return fig

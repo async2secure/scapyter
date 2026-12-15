@@ -180,3 +180,18 @@ def test_notebook_reproduces_runner(tone_file, tmp_path, kwargs):
     execute(config_to_notebook(config), include_plots=True)
     report = run_filter(replace(config, output_path=str(tmp_path / "runner.h5")), on_progress=quiet)
     np.testing.assert_array_equal(read_all(config.output_path)[0], read_all(report.output_path)[0])
+
+
+def test_filtered_region_keeps_its_time_from_trigger(tone_file, tmp_path):
+    from scapyter.infrastructure.h5.writers.h5_project_file_writer import write_time_axis
+
+    source = tmp_path / "timed.h5"
+    source.write_bytes(open(tone_file[0], "rb").read())
+    write_time_axis(str(source), 1 / FS, -10e-6)
+    report = run_filter(
+        lowpass(str(source), tmp_path, sample_range=Range(500, 1500)), on_progress=quiet
+    )
+    with open_project_file(report.output_path) as reader:
+        assert reader.horiz_interval == pytest.approx(1 / FS)
+        # sample 500 of the source was taken 10 us before the trigger + 500 / FS
+        assert reader.time_origin == pytest.approx(-10e-6 + 500 / FS)

@@ -9,6 +9,11 @@ VERTICAL_GAIN_ATTR = "vertical_gain"
 VERTICAL_OFFSET_ATTR = "vertical_offset"
 ADC_BITS_ATTR = "adc_bits"
 HORIZ_INTERVAL_ATTR = "horiz_interval"
+# Time of sample 0 relative to the trigger, in seconds (negative = before the
+# trigger), as an oscilloscope reports it. Same name as the trace collector's.
+TIME_ORIGIN_ATTR = "trigger_offset_s"
+# Other names some collectors use for the sample period, read as a fallback.
+SAMPLE_INTERVAL_FALLBACK_ATTRS = ("sample_interval_s",)
 
 RAW_INT16_FORMAT = "int16_raw"
 
