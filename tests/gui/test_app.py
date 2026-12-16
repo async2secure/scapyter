@@ -248,3 +248,48 @@ def test_progress_text_updates_while_running(aes_file, monkeypatch):
     assert tab.progress_text.object == "50% · elapsed 0:20 · ETA 0:20"
     tab._set_running(False)
     assert not tab.progress_text.visible
+
+
+def test_known_key_entered_after_the_run_redraws_results(aes_file):
+    app = ScapyterApp(aes_file)
+    tab = app.cpa
+    tab.byte_locations.value = [0, 3]
+    run(tab)
+    assert "match the known key" not in tab.results[0].object
+    assert "known" not in tab.results[1].object.columns
+    tab.byte_select.value = 3
+    assert "green = known key" not in tab.detail[0].object
+
+    tab.known_key.value = KEY.hex()  # no new run
+    assert not tab.message.visible, tab.message.object
+    assert tab.report.config.known_key == KEY.hex()  # saved results carry it
+    assert "2/2 bytes match" in tab.results[0].object
+    assert tab.results[1].object["rank"].tolist() == [0, 0]
+    assert tab.byte_select.value == 3  # the shown byte stays
+    assert "green = known key" in tab.detail[0].object
+
+    wrong = bytes([KEY[0] ^ 1]) + KEY[1:]
+    tab.known_key.value = wrong.hex()
+    assert "1/2 bytes match" in tab.results[0].object
+
+    tab.known_key.value = "abcd"  # wrong length: the results keep the last key
+    assert tab.message.alert_type == "warning"
+    assert "16 bytes" in tab.message.object
+    assert "1/2 bytes match" in tab.results[0].object
+
+    tab.known_key.value = ""  # cleared
+    assert "match the known key" not in tab.results[0].object
+
+
+def test_known_key_change_needs_a_run_when_guesses_depend_on_it(aes_file):
+    app = ScapyterApp(aes_file)
+    tab = app.cpa
+    tab.byte_locations.value = [0]
+    tab.known_key.value = KEY.hex()
+    tab.key_guesses.value = "known+3"
+    run(tab)
+    assert tab.report is not None, tab.message.object
+    tab.known_key.value = bytes(16).hex()
+    assert tab.message.alert_type == "warning"
+    assert "run again" in tab.message.object
+    assert tab.report.config.known_key == KEY.hex()

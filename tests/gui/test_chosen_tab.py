@@ -189,3 +189,13 @@ def test_loading_config_updates_file_info(aes_file, tvla_file):
     app.cpa.load_config.value = CpaConfig(file_path=aes_file).to_json().encode()
     assert app.project.path_input.value == aes_file
     assert "600 traces" in app.project.info.object
+
+
+def test_master_key_entered_after_the_run_redraws_results(app):
+    tab = app.chosen
+    run(tab)
+    assert "match the known key" not in tab.results[0].object
+    tab.known_key.from_file.clicks += 1  # no new run
+    assert not tab.message.visible, tab.message.object
+    assert "16/16 bytes match" in tab.results[0].object
+    assert "Expected K0 (the master key)" in tab.results[0].object

@@ -65,6 +65,7 @@ from scapyter.application.analysis_runner import (
     trace_spectrogram,
 )
 from scapyter.application.chosen_modes import CHOSEN_MODES
+from scapyter.application.key_guesses import KeyGuessSpec
 from scapyter.application.config import (
     DATA_SOURCES,
     KEYED_TARGETS,
@@ -1525,11 +1526,12 @@ class KeyRecoveryView:
     def show(self, report: KeyRecoveryReport, extra_summary: str = "") -> list:
         self.report = report
         options = sorted(r.byte_index for r in report.results)
+        keep = self.byte_select.value if self.byte_select.value in options else options[0]
         self.byte_select.options = options
-        if self.byte_select.value == options[0]:
+        if self.byte_select.value == keep:
             self._show_byte()
         else:
-            self.byte_select.value = options[0]
+            self.byte_select.value = keep
         summary = key_summary(report) + (f"  \n{extra_summary}" if extra_summary else "")
         return [
             pn.pane.Markdown(summary),
@@ -1608,7 +1610,36 @@ def rank_table(report: KeyRecoveryReport, top_n: int = 3) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-class CpaTab(AnalysisTab):
+class KnownKeyRedraw:
+    """For key-recovery tabs: a known key entered after a run is applied
+    to the shown results (rank table, green line), with no need to run again."""
+
+    def watch_known_key(self) -> None:
+        self.known_key.text.param.watch(self._on_known_key, "value")
+
+    def _on_known_key(self, event=None) -> None:
+        report = self.report
+        if report is None or self.known_key.value == report.config.known_key:
+            return
+        if KeyGuessSpec.parse(report.config.key_guesses).needs_known_key:
+            self._show_message(
+                "These results only tried key guesses around the previous known key; "
+                "run again to use the new one.",
+                "warning",
+            )
+            return
+        try:
+            updated = replace(report, config=replace(report.config, known_key=self.known_key.value))
+            updated.known_key_ranks  # a key of the wrong length fails here
+        except Exception as exc:
+            self._show_message(f"Known key not applied to the results: {exc}", "warning")
+            return
+        self.message.visible = False
+        self.report = updated
+        self.show_report(updated)
+
+
+class CpaTab(KnownKeyRedraw, AnalysisTab):
     analysis_name = "cpa"
     config_type = CpaConfig
 
@@ -1639,6 +1670,7 @@ class CpaTab(AnalysisTab):
         self._sync_round_key()
         self.view = KeyRecoveryView(state)
         super().__init__(state, **params)
+        self.watch_known_key()
 
     def _sync_round_key(self, event=None) -> None:
         keyed = KEYED_TARGETS.get(self.target.value)
@@ -1839,7 +1871,7 @@ def _parse_byte_list(text: str) -> tuple[int, ...]:
 GROUP_COLUMNS = ["bytes", "first trace", "end trace"]
 
 
-class ChosenTab(AnalysisTab):
+class ChosenTab(KnownKeyRedraw, AnalysisTab):
     """Chosen-plaintext / chosen-ciphertext register attack.
 
     The traces are split into blocks, each attacking the key bytes whose
@@ -1878,6 +1910,7 @@ class ChosenTab(AnalysisTab):
         self._groups_auto = True
         self._setting_groups = False
         super().__init__(state, **params)
+        self.watch_known_key()
         self.batch_size.value = 100
 
         self.mode.param.watch(self._on_mode, "value")
