@@ -23,9 +23,25 @@ from scapyter.application.config import (
     TvlaConfig,
 )
 from scapyter.application.key_guesses import KeyGuessSpec, describe
+from scapyter.application.custom_targets import definition_source, is_custom
 from scapyter.domain.value_object import Range
 
 PLOT_TAG = "plot"
+
+
+def _target_imports(name: str) -> list[str]:
+    """Import line for a built-in target; a custom one is defined in its own cell."""
+    return [] if is_custom(name) else [f"from scapyter.domain.targets.targets import {name}"]
+
+
+def _target_definition_cells(name: str) -> list:
+    source = definition_source(name)
+    if source is None:
+        return []
+    return [
+        new_markdown_cell(f"Custom target `{name}`, as defined in the scapyter GUI."),
+        new_code_cell(source.rstrip("\n")),
+    ]
 
 
 def _range_expr(value: Range | None, count_expr: str) -> str:
@@ -168,12 +184,13 @@ def cpa_notebook(config: CpaConfig) -> nbformat.NotebookNode:
                     "from scapyter.domain.analysis.correlation.value_objects.correlation_functions import CorrelationFunction",
                     f"from scapyter.domain.leakage_functions.leakage_functions import {config.leakage_function}",
                     "from scapyter.domain.leakage_model.leakage_model import LeakageModel",
-                    f"from scapyter.domain.targets.targets import {config.target}",
+                    *_target_imports(config.target),
                     "from scapyter.domain.value_object import KeyByteGuesses",
                     "from scapyter.ui.correlation_plotter import CorrelationPlotter",
                 ],
             )
         ),
+        *_target_definition_cells(config.target),
         new_code_cell(
             "\n".join(
                 [
@@ -530,10 +547,11 @@ def snr_notebook(config: SnrConfig) -> nbformat.NotebookNode:
                     "from scapyter.domain.analysis.snr.accumulator import SnrAccumulator",
                     f"from scapyter.domain.leakage_functions.leakage_functions import {config.leakage_function}",
                     "from scapyter.domain.progress_range.progress_range import get_progress_batch",
-                    f"from scapyter.domain.targets.targets import {config.target}",
+                    *_target_imports(config.target),
                 ],
             )
         ),
+        *_target_definition_cells(config.target),
         new_code_cell(
             "\n".join(
                 [

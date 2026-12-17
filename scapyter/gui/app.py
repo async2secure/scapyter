@@ -65,6 +65,7 @@ from scapyter.application.analysis_runner import (
     trace_spectrogram,
 )
 from scapyter.application.chosen_modes import CHOSEN_MODES
+from scapyter.application import custom_targets
 from scapyter.application.key_guesses import KeyGuessSpec
 from scapyter.application.config import (
     DATA_SOURCES,
@@ -3424,6 +3425,132 @@ def _round_label(key_length: int, key_round: int) -> str:
     return f"K{key_round}" + (" (master)" if key_round == 0 else "")
 
 
+def refresh_target_options(select, include_keyed: bool = False) -> None:
+    """Re-list the targets in ``select`` (after custom targets changed),
+    keeping the chosen one if it still exists."""
+    options = target_options(include_keyed=include_keyed)
+    current = select.value
+    select.options = options
+    select.value = current if current in options.values() else "SboxOutput"
+
+
+class CustomTargetsTab(pn.viewable.Viewer):
+    """Write your own target (intermediate value) in Python and use it in
+    CPA and SNR like the built-in ones."""
+
+    help_text = (
+        "Write a class that subclasses `Target`; its `calculate` gets the known "
+        "data rows (`known_data`, traces × 16 bytes), the byte position and one key "
+        "guess, and returns one byte value (0-255) per trace. `np`, `Target`, `SBOX`, "
+        "`INV_SBOX`, `shift_rows`, `inverse_shift_rows`, `mix_columns` and "
+        "`inverse_mix_columns` are already imported. The first line of the class "
+        "docstring is shown next to its name in the Target lists.  \n"
+        "**Add** checks the class on random data, then adds it to the Target lists of "
+        "the CPA and SNR tabs. Targets are kept for the next session, and exported "
+        "notebooks include their code. The code runs as ordinary Python on this "
+        "computer: only add code you wrote or trust."
+    )
+
+    def __init__(self, on_change=None, **params):
+        super().__init__(**params)
+        self.on_change = on_change
+        self.editor = pn.widgets.CodeEditor(
+            value=custom_targets.TEMPLATE,
+            language="python",
+            height=280,
+            sizing_mode="stretch_width",
+        )
+        self.check_button = pn.widgets.Button(label="Check", width=100)
+        self.add_button = pn.widgets.Button(label="Add / update target", color="primary", width=170)
+        self.new_button = pn.widgets.Button(label="New", width=80)
+        self.targets = pn.widgets.Select(label="Custom targets", options=[], size=6, width=300)
+        self.edit_button = pn.widgets.Button(label="Edit", width=80)
+        self.remove_button = pn.widgets.Button(label="Remove", color="danger", width=90)
+        self.message = pn.pane.Alert(visible=False, sizing_mode="stretch_width")
+
+        self.check_button.on_click(self._on_check)
+        self.add_button.on_click(self._on_add)
+        self.new_button.on_click(self._on_new)
+        self.edit_button.on_click(self._on_edit)
+        self.remove_button.on_click(self._on_remove)
+        self._refresh_list()
+
+    def _show(self, text: str, kind: str) -> None:
+        self.message.object = text
+        self.message.alert_type = kind
+        self.message.visible = True
+
+    def _refresh_list(self) -> None:
+        names = list(custom_targets.custom_targets())
+        self.targets.options = names
+        if names and self.targets.value not in names:
+            self.targets.value = names[-1]
+        for button in (self.edit_button, self.remove_button):
+            button.disabled = not names
+
+    def _changed(self) -> None:
+        self._refresh_list()
+        if self.on_change is not None:
+            self.on_change()
+
+    def _on_check(self, event=None) -> None:
+        try:
+            custom = custom_targets.compile_target(self.editor.value)
+        except ValueError as exc:
+            self._show(str(exc), "danger")
+            return
+        self._show(f"`{custom.name}` works on test data. Press **Add** to use it.", "success")
+
+    def _on_add(self, event=None) -> None:
+        try:
+            custom = custom_targets.compile_target(self.editor.value)
+            replacing = custom_targets.is_custom(custom.name)
+            custom_targets.define_target(self.editor.value)
+        except ValueError as exc:
+            self._show(str(exc), "danger")
+            return
+        self.targets.value = None
+        self._changed()
+        self.targets.value = custom.name
+        verb = "Updated" if replacing else "Added"
+        self._show(
+            f"{verb} target `{custom.name}`; choose it in the CPA or SNR tab's Target list.",
+            "success",
+        )
+
+    def _on_new(self, event=None) -> None:
+        self.editor.value = custom_targets.TEMPLATE
+        self.message.visible = False
+
+    def _on_edit(self, event=None) -> None:
+        custom = custom_targets.custom_targets().get(self.targets.value)
+        if custom is not None:
+            self.editor.value = custom.source
+            self.message.visible = False
+
+    def _on_remove(self, event=None) -> None:
+        name = self.targets.value
+        if not name:
+            return
+        try:
+            custom_targets.remove_target(name)
+        except ValueError as exc:
+            self._show(str(exc), "danger")
+            return
+        self._changed()
+        self._show(f"Removed target `{name}`.", "info")
+
+    def __panel__(self):
+        return pn.Column(
+            pn.pane.Markdown(self.help_text),
+            self.editor,
+            pn.Row(self.new_button, self.check_button, self.add_button),
+            self.message,
+            pn.Row(self.targets, pn.Column(self.edit_button, self.remove_button)),
+            sizing_mode="stretch_width",
+        )
+
+
 class KeyScheduleTab(pn.viewable.Viewer):
     """Expand an AES-128/256 key (or a recovered round key) into every round key."""
 
@@ -3519,6 +3646,7 @@ class KeyScheduleTab(pn.viewable.Viewer):
 class ScapyterApp(pn.viewable.Viewer):
     def __init__(self, file_path: str | None = None, **params):
         super().__init__(**params)
+        self.target_problems = custom_targets.load_saved()
         self.state = ProjectState()
         self.project = ProjectPanel(self.state)
         self.viewer = TraceViewer(self.state)
@@ -3532,8 +3660,19 @@ class ScapyterApp(pn.viewable.Viewer):
         self.slice = SliceTab(self.state, on_output=self.project.load)
         self.frequency = FrequencyTab(self.state, on_output=self.project.load)
         self.key_schedule = KeyScheduleTab(self.state)
+        self.custom_targets = CustomTargetsTab(on_change=self._on_targets_changed)
+        if self.target_problems:
+            self.custom_targets._show(
+                "Some saved custom targets could not be defined:  \n"
+                + "  \n".join(f"- {p}" for p in self.target_problems),
+                "warning",
+            )
         if file_path:
             self.project.load(str(file_path))
+
+    def _on_targets_changed(self) -> None:
+        refresh_target_options(self.cpa.target, include_keyed=True)
+        refresh_target_options(self.snr.target)
 
     def __panel__(self):
         return pn.Column(
@@ -3569,6 +3708,7 @@ class ScapyterApp(pn.viewable.Viewer):
                 ("CPA", self.cpa),
                 ("Chosen input", self.chosen),
                 ("Key schedule", self.key_schedule),
+                ("Custom targets", self.custom_targets),
                 dynamic=False,
                 sizing_mode="stretch_width",
             ),
