@@ -1,6 +1,7 @@
 """use_gpu: same results as the CPU, and a clear fallback without a GPU."""
 
 import sys
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -90,9 +91,41 @@ def test_running_out_of_gpu_memory_falls_back(config, monkeypatch):
 
 def test_config_and_notebook_carry_the_setting(config):
     assert config_from_json(config.to_json()) == config
-    assert not ChosenConfig(file_path="x").use_gpu
-    source = "\n".join(c.source for c in config_to_notebook(config).cells if c.cell_type == "code")
-    assert "use_gpu=True" in source
+    assert ChosenConfig(file_path="x").use_gpu is None
+    for use_gpu, expected in ((True, "use_gpu=True"), (False, "use_gpu=False"), (None, None)):
+        changed = replace(config, use_gpu=use_gpu)
+        assert config_from_json(changed.to_json()) == changed
+        cells = config_to_notebook(changed).cells
+        source = "\n".join(c.source for c in cells if c.cell_type == "code")
+        assert expected in source if expected else "use_gpu" not in source
+
+
+@pytest.mark.parametrize("use_gpu", [None, True, False])
+@pytest.mark.parametrize("threshold", [24, 25])  # the file has 24 samples
+def test_automatic_choice_follows_the_trace_length(torch, config, monkeypatch, use_gpu, threshold):
+    monkeypatch.setattr(chosen_analysis_service, "AUTO_GPU_SAMPLES", threshold)
+    report = run_chosen(replace(config, use_gpu=use_gpu), on_progress=quiet)
+    assert report.used_gpu == (threshold <= 24 if use_gpu is None else use_gpu)
+    assert report.gpu_problem is None
+
+
+def test_automatic_choice_without_a_gpu_is_not_a_problem(config, monkeypatch):
+    monkeypatch.setattr(chosen_analysis_service, "AUTO_GPU_SAMPLES", 1)
+    monkeypatch.setitem(sys.modules, "torch", None)
+    report = run_chosen(replace(config, use_gpu=None), on_progress=quiet)
+    assert not report.used_gpu and report.gpu_problem is None
+    assert len(report.results) == 16
+
+
+def test_gui_choices_round_trip(config):
+    pytest.importorskip("panel")
+    from scapyter.gui.app import ScapyterApp
+
+    tab = ScapyterApp(config.file_path).chosen
+    assert tab.config_from_widgets().use_gpu is None
+    for use_gpu in (True, False, None):
+        tab.set_config(replace(config, use_gpu=use_gpu))
+        assert tab.config_from_widgets().use_gpu is use_gpu
 
 
 def test_gui_reports_the_fallback(config, monkeypatch):
@@ -104,7 +137,7 @@ def test_gui_reports_the_fallback(config, monkeypatch):
     monkeypatch.setitem(sys.modules, "torch", None)
     tab = ScapyterApp(config.file_path).chosen
     tab.set_config(config)
-    assert tab.use_gpu.value
+    assert tab.compute_on.value == "gpu"
     asyncio.run(tab._on_run())
     assert tab.report is not None
     assert tab.message.visible and "Ran on the CPU" in tab.message.object

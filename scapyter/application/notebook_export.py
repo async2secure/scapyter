@@ -366,9 +366,9 @@ def chosen_notebook(config: ChosenConfig) -> nbformat.NotebookNode:
                         else ["    key_guesses=lambda byte: KeyByteGuesses(key_guesses[byte]),"]
                     ),
                     *(
-                        ["    use_gpu=True,  # falls back to the CPU, see attack.gpu_problem"]
-                        if config.use_gpu
-                        else []
+                        []
+                        if config.use_gpu is None  # the default: by trace length
+                        else [f"    use_gpu={config.use_gpu},"]
                     ),
                     ")",
                     f"results = attack.attack_groups(groups, batch_size={config.batch_size})",

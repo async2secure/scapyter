@@ -35,6 +35,9 @@ import panel as pn
 import param
 
 from scapyter.application import memory
+from scapyter.application.analysis.correlation.chosen_analysis.chosen_analysis_service import (
+    AUTO_GPU_SAMPLES,
+)
 from scapyter.application.analysis_runner import (
     ChosenReport,
     CpaReport,
@@ -2102,6 +2105,10 @@ def _parse_byte_list(text: str) -> tuple[int, ...]:
 GROUP_COLUMNS = ["bytes", "first trace", "end trace"]
 
 
+# "Compute on" choices -> ChosenConfig.use_gpu
+COMPUTE_ON = {"auto": None, "gpu": True, "cpu": False}
+
+
 class ChosenTab(KnownKeyRedraw, AnalysisTab):
     """Chosen-plaintext / chosen-ciphertext register attack.
 
@@ -2134,7 +2141,16 @@ class ChosenTab(KnownKeyRedraw, AnalysisTab):
         self.round_key = pn.widgets.TextInput(label="Round key", placeholder="hex", width=300)
         self.known_key = KeyInput(state, "Known master key (hex)")
         self.key_guesses = key_guess_input()
-        self.use_gpu = pn.widgets.Checkbox(label="Use GPU", value=False, align="end")
+        self.compute_on = pn.widgets.Select(
+            label="Compute on",
+            options={"Automatic": "auto", "GPU": "gpu", "CPU": "cpu"},
+            value="auto",
+            width=130,
+            description=(
+                f"Automatic uses the GPU from {AUTO_GPU_SAMPLES:,} samples per trace, "
+                "if there is a usable one"
+            ),
+        )
         self.mode_note = pn.pane.Markdown(margin=(0, 10))
         self.groups = pn.widgets.Tabulator(
             pd.DataFrame(columns=GROUP_COLUMNS),
@@ -2294,7 +2310,7 @@ class ChosenTab(KnownKeyRedraw, AnalysisTab):
             self.round_key,
             self.known_key.row(),
             self.key_guesses,
-            self.use_gpu,
+            self.compute_on,
         ]
 
     def memory_widgets(self):
@@ -2311,7 +2327,7 @@ class ChosenTab(KnownKeyRedraw, AnalysisTab):
             key_guesses=self.key_guesses.value.strip() or "all",
             # None keeps configs for the mode's own field as they were
             data_source=None if self.data_source.value == mode.data_source.value else self.data_source.value,
-            use_gpu=self.use_gpu.value,
+            use_gpu=COMPUTE_ON[self.compute_on.value],
         )
 
     def config_from_widgets(self) -> ChosenConfig:
@@ -2333,7 +2349,7 @@ class ChosenTab(KnownKeyRedraw, AnalysisTab):
         self.round_key.value = config.round_key or ""
         self.known_key.value = config.known_key
         self.key_guesses.value = config.key_guesses
-        self.use_gpu.value = config.use_gpu
+        self.compute_on.value = {v: k for k, v in COMPUTE_ON.items()}[config.use_gpu]
         if config.groups:
             self._set_groups(list(config.groups))
             self._groups_auto = False
@@ -2351,7 +2367,10 @@ class ChosenTab(KnownKeyRedraw, AnalysisTab):
             extra = f"Expected {report.config.mode_info.recovers}: `{expected.hex(' ').upper()}`"
         self.results[:] = self.view.show(report, extra_summary=extra)
         if report.gpu_problem:
-            self._show_message(f"Ran on the CPU: {report.gpu_problem}.", "warning")
+            where = "Partly ran" if report.used_gpu else "Ran"
+            self._show_message(f"{where} on the CPU: {report.gpu_problem}.", "warning")
+        elif report.used_gpu:
+            self._show_message("Correlated on the GPU.", "success")
 
     def extra_sections(self) -> list:
         groups_editor = pn.Column(

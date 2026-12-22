@@ -396,8 +396,8 @@ class ChosenConfig(AnalysisConfig):
     data_source: metadata field with the known data. None means the mode's
         own field (plaintext or ciphertext); any other field of 16 bytes per
         trace can be used instead, e.g. a second ciphertext field.
-    use_gpu: correlate on the GPU, in float32; needs PyTorch with CUDA. The
-        CPU is used if there is no usable GPU.
+    use_gpu: correlate on the GPU, in float32; needs PyTorch with CUDA. None
+        uses it for long traces only. The CPU is used if there is no usable GPU.
     """
 
     ANALYSIS: ClassVar[str] = "chosen"
@@ -408,7 +408,7 @@ class ChosenConfig(AnalysisConfig):
     known_key: str | None = None
     key_guesses: str = "all"
     data_source: str | None = None
-    use_gpu: bool = False
+    use_gpu: bool | None = None
 
     def __post_init__(self):
         super().__post_init__()

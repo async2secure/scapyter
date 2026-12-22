@@ -44,6 +44,10 @@ from scapyter.domain.value_object import (
     KeyByteGuesses,
 )
 
+# With use_gpu=None, the GPU is used from this many samples per trace. Below
+# it the CPU needs a few seconds at most, about as long as starting PyTorch.
+AUTO_GPU_SAMPLES = 100_000
+
 
 class ChosenRegisterAttack:
     """Runs the 32-CPA register attack over the traces selected by each AttackGroup's
@@ -56,10 +60,12 @@ class ChosenRegisterAttack:
         data_source: DataSource | str,
         target_factory: Callable[[int], Target],
         key_guesses: Callable[[int], KeyByteGuesses] | None = None,
-        use_gpu: bool = False,
+        use_gpu: bool | None = None,
     ):
         """use_gpu: correlate on the GPU (needs PyTorch with CUDA) in float32.
-        Without a usable GPU the CPU is used and ``gpu_problem`` says why."""
+        None decides by the number of samples, see AUTO_GPU_SAMPLES. Without a
+        usable GPU the CPU is used; ``gpu_problem`` says why if the GPU was
+        asked for, or failed during the run."""
         self._project_file_reader = project_file_reader
         self._data_source = data_source
         # key_guesses(byte_location) -> KeyByteGuesses; default: all 256 values
@@ -74,6 +80,7 @@ class ChosenRegisterAttack:
         self._target_factory = target_factory
         self._use_gpu = use_gpu
         self.gpu_problem: str | None = None  # why the last run fell back to the CPU
+        self.used_gpu = False  # whether the last run got any result from the GPU
 
     # ------------------------------------------------------------------
     # Convenience constructors for the two common, round-1 cases
@@ -111,15 +118,20 @@ class ChosenRegisterAttack:
             for bit in range(8)
         ]
 
-    def _find_gpu(self):
+    def _find_gpu(self, groups: list[AttackGroup]):
         """The torch module if a GPU is wanted and usable, else None."""
-        self.gpu_problem = None
-        if not self._use_gpu:
+        self.gpu_problem, self.used_gpu = None, False
+        wanted = self._use_gpu
+        if wanted is None:
+            samples = max((g.range_parameters.sample_count for g in groups), default=0)
+            wanted = samples >= AUTO_GPU_SAMPLES
+        if not wanted:
             return None
         try:
             return usable_gpu()
         except GpuUnavailable as exc:
-            self.gpu_problem = str(exc)
+            if self._use_gpu:  # not having a GPU is only a problem if asked for
+                self.gpu_problem = str(exc)
             return None
 
     def _byte_result(
@@ -131,6 +143,7 @@ class ChosenRegisterAttack:
     ) -> CpaByteResult:
         try:
             corr_matrix = correlation.compute(byte_location, torch)
+            self.used_gpu |= torch is not None
         except GpuUnavailable as exc:
             self.gpu_problem = str(exc)
             corr_matrix = correlation.compute(byte_location)
@@ -165,7 +178,7 @@ class ChosenRegisterAttack:
         on_progress(done, total) counts batches across all groups; without it
         a tqdm bar is shown per group.
         """
-        torch = self._find_gpu()
+        torch = self._find_gpu(groups)
         batch_lists = []
         for group in groups:
             trace_range = group.range_parameters.trace_range
@@ -225,7 +238,7 @@ class ChosenRegisterAttack:
                 "so snapshots are evenly spaced"
             )
 
-        torch = self._find_gpu()
+        torch = self._find_gpu(groups)
         all_snapshots = []
         for group in groups:
             models = {b: self.build_models(b) for b in group.byte_locations}
