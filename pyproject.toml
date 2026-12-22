@@ -18,6 +18,7 @@ dependencies = [
     "jinja2",
     "tqdm",
     "scipy",  # signal filters, imported by scapyter.application.config
+    "threadpoolctl",
 ]
 
 authors = [
@@ -33,6 +34,9 @@ classifiers = [
 gui = [
     "panel>=1.10,<2",
     "nbformat>=5",
+]
+gpu = [
+    "torch",  # optional: chosen-input attacks on a CUDA GPU
 ]
 dev = [
     "jupyter",

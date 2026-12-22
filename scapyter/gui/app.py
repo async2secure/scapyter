@@ -2134,6 +2134,7 @@ class ChosenTab(KnownKeyRedraw, AnalysisTab):
         self.round_key = pn.widgets.TextInput(label="Round key", placeholder="hex", width=300)
         self.known_key = KeyInput(state, "Known master key (hex)")
         self.key_guesses = key_guess_input()
+        self.use_gpu = pn.widgets.Checkbox(label="Use GPU", value=False, align="end")
         self.mode_note = pn.pane.Markdown(margin=(0, 10))
         self.groups = pn.widgets.Tabulator(
             pd.DataFrame(columns=GROUP_COLUMNS),
@@ -2287,7 +2288,14 @@ class ChosenTab(KnownKeyRedraw, AnalysisTab):
 
     # -- config ---------------------------------------------------------- #
     def option_widgets(self):
-        return [self.mode, self.data_source, self.round_key, self.known_key.row(), self.key_guesses]
+        return [
+            self.mode,
+            self.data_source,
+            self.round_key,
+            self.known_key.row(),
+            self.key_guesses,
+            self.use_gpu,
+        ]
 
     def memory_widgets(self):
         return [self.groups, self.mode, self.key_guesses, self.known_key.text]
@@ -2303,6 +2311,7 @@ class ChosenTab(KnownKeyRedraw, AnalysisTab):
             key_guesses=self.key_guesses.value.strip() or "all",
             # None keeps configs for the mode's own field as they were
             data_source=None if self.data_source.value == mode.data_source.value else self.data_source.value,
+            use_gpu=self.use_gpu.value,
         )
 
     def config_from_widgets(self) -> ChosenConfig:
@@ -2324,6 +2333,7 @@ class ChosenTab(KnownKeyRedraw, AnalysisTab):
         self.round_key.value = config.round_key or ""
         self.known_key.value = config.known_key
         self.key_guesses.value = config.key_guesses
+        self.use_gpu.value = config.use_gpu
         if config.groups:
             self._set_groups(list(config.groups))
             self._groups_auto = False
@@ -2340,6 +2350,8 @@ class ChosenTab(KnownKeyRedraw, AnalysisTab):
         if expected is not None:
             extra = f"Expected {report.config.mode_info.recovers}: `{expected.hex(' ').upper()}`"
         self.results[:] = self.view.show(report, extra_summary=extra)
+        if report.gpu_problem:
+            self._show_message(f"Ran on the CPU: {report.gpu_problem}.", "warning")
 
     def extra_sections(self) -> list:
         groups_editor = pn.Column(

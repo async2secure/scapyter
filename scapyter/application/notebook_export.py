@@ -365,6 +365,11 @@ def chosen_notebook(config: ChosenConfig) -> nbformat.NotebookNode:
                         if KeyGuessSpec.parse(config.key_guesses).kind == "all"
                         else ["    key_guesses=lambda byte: KeyByteGuesses(key_guesses[byte]),"]
                     ),
+                    *(
+                        ["    use_gpu=True,  # falls back to the CPU, see attack.gpu_problem"]
+                        if config.use_gpu
+                        else []
+                    ),
                     ")",
                     f"results = attack.attack_groups(groups, batch_size={config.batch_size})",
                 ]

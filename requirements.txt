@@ -10,6 +10,7 @@ matplotlib
 pandas
 jinja2
 scipy
+threadpoolctl
 tqdm
 torch
 torchvision

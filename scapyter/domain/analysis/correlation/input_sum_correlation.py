@@ -9,10 +9,19 @@ many traces it has.
 Inputs that do not repeat still work: once more than ``max_inputs`` distinct
 ones are held, their sums are folded into per-guess totals (which need
 guesses x samples values for every model) and collecting starts again.
+
+The matrix products run on several CPU threads, each with its own block of
+samples, or for ``compute`` optionally on a GPU.
 """
 
-import numpy as np
+import os
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 
+import numpy as np
+from threadpoolctl import threadpool_limits
+
+from scapyter.domain.analysis.correlation.gpu import GpuSumAbs
 from scapyter.domain.analysis.correlation.trace_statistics_accumulator import (
     TraceStatisticsAccumulator,
 )
@@ -22,6 +31,24 @@ from scapyter.domain.leakage_model.leakage_model import LeakageModel
 MAX_INPUTS = 512
 # samples correlated at once: keeps the working arrays small and in CPU cache
 CHUNK_SAMPLES = 4096
+# a GPU needs larger blocks to be kept busy (about 200 MB of its memory each)
+GPU_CHUNK_SAMPLES = 65536
+
+
+# one thread per physical core; hyperthreads do not speed up matrix products
+WORKERS = max(1, (os.cpu_count() or 2) // 2)
+MIN_CHUNK_SAMPLES = 128  # smaller blocks cost more to hand out than they gain
+
+
+def _in_parallel(job: Callable[[slice], None], chunks: list[slice]) -> None:
+    """Run ``job`` for every chunk on up to ``WORKERS`` threads.
+
+    BLAS is held to one thread meanwhile: splitting each of the many small
+    products over all cores makes the threads wait for each other instead.
+    """
+    with threadpool_limits(1, user_api="blas"), ThreadPoolExecutor(WORKERS) as pool:
+        for _ in pool.map(job, chunks):
+            pass  # re-raises a job's exception
 
 
 class _ModelTotals:
@@ -92,10 +119,13 @@ class InputSumCorrelation:
                 self._sums[position] += trace
                 self._counts[position] += 1
 
-    def compute(self, key: int) -> np.ndarray:
+    def compute(self, key: int, torch=None) -> np.ndarray:
         """Sum of |correlation| over the key's models, (guesses, samples).
 
         Can be called at any time; accumulating may continue afterwards.
+        With ``torch`` (from ``gpu.usable_gpu``) the products run on the GPU
+        and the result is float32 instead of float64; GpuUnavailable is
+        raised if its memory runs out.
         """
         statistics = self._statistics.compute()
         n = statistics.processed_traces
@@ -117,15 +147,36 @@ class InputSumCorrelation:
             scale[variance > 0] = 1 / np.sqrt(variance[variance > 0])
             prepared.append(((leakage - mean) * scale, mean, scale, totals))
 
-        result = np.zeros((len(prepared[0][1]), len(x_scale)))
-        for chunk, sums in self._sum_chunks():
-            sums *= x_scale[chunk]
-            for leakage, mean, scale, totals in prepared:
-                corr = leakage.T @ sums
-                if totals is not None:
-                    folded = totals.xm[:, chunk] - np.outer(mean, self._folded_x[chunk])
-                    corr += folded * scale[:, None] * x_scale[chunk]
-                result[:, chunk] += np.abs(corr, out=corr)
+        def offset(mean, scale, totals, chunk):
+            """The folded inputs' share of the correlation."""
+            if totals is None:
+                return None
+            folded = totals.xm[:, chunk] - np.outer(mean, self._folded_x[chunk])
+            return folded * scale[:, None] * x_scale[chunk]
+
+        shape = (len(prepared[0][1]), len(x_scale))
+        if torch is not None:
+            sum_abs = GpuSumAbs(torch, [leakage for leakage, *_ in prepared])
+            result = np.zeros(shape, dtype=np.float32)
+            for chunk in self._chunks(max(self._chunk_samples, GPU_CHUNK_SAMPLES)):
+                offsets = (offset(*rest, chunk) for _, *rest in prepared)
+                result[:, chunk] = sum_abs(self._sums_of(chunk) * x_scale[chunk], offsets)
+        else:
+            result = np.zeros(shape)
+
+            def correlate(chunk: slice) -> None:
+                sums = self._sums_of(chunk) * x_scale[chunk]
+                total = np.zeros((shape[0], sums.shape[1]))
+                corr = np.empty_like(total)
+                for leakage, *rest in prepared:
+                    np.matmul(leakage.T, sums, out=corr)
+                    folded = offset(*rest, chunk)
+                    if folded is not None:
+                        corr += folded
+                    total += np.abs(corr, out=corr)
+                result[:, chunk] = total
+
+            _in_parallel(correlate, self._cpu_chunks())
         result[:, ~varying] = 0.0
         return result
 
@@ -135,12 +186,19 @@ class InputSumCorrelation:
         inputs = np.stack(self._inputs)
         return [model.calculate(inputs).astype(np.float64) for model in self._models[key]]
 
-    def _sum_chunks(self):
-        """(slice, (inputs, samples) block of the per-input sums) pairs."""
+    def _chunks(self, size: int) -> list[slice]:
         sample_count = len(self._shift)
-        for start in range(0, sample_count, self._chunk_samples):
-            chunk = slice(start, min(start + self._chunk_samples, sample_count))
-            yield chunk, np.stack([row[chunk] for row in self._sums])
+        return [slice(a, min(a + size, sample_count)) for a in range(0, sample_count, size)]
+
+    def _cpu_chunks(self) -> list[slice]:
+        """Blocks of up to ``chunk_samples``, smaller ones for short traces so
+        that every worker still gets one."""
+        share = max(MIN_CHUNK_SAMPLES, -(-len(self._shift) // WORKERS))
+        return self._chunks(min(self._chunk_samples, share))
+
+    def _sums_of(self, chunk: slice) -> np.ndarray:
+        """(inputs, samples) block of the per-input sums."""
+        return np.stack([row[chunk] for row in self._sums])
 
     def _fold(self) -> None:
         """Move the held inputs into the per-guess totals and start afresh."""
@@ -162,9 +220,13 @@ class InputSumCorrelation:
         for leakage, totals in pairs:
             totals.m += counts @ leakage
             totals.m2 += counts @ np.square(leakage)
-        for chunk, sums in self._sum_chunks():
+
+        def fold(chunk: slice) -> None:
+            sums = self._sums_of(chunk)
             self._folded_x[chunk] += sums.sum(axis=0)
             for leakage, totals in pairs:
                 totals.xm[:, chunk] += leakage.T @ sums
+
+        _in_parallel(fold, self._cpu_chunks())
 
         self._index, self._inputs, self._sums, self._counts = {}, [], [], []

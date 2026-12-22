@@ -20,6 +20,7 @@ from typing import Callable
 from tqdm import tqdm
 
 from scapyter.application.analysis.models.attack_group import AttackGroup
+from scapyter.domain.analysis.correlation.gpu import GpuUnavailable, usable_gpu
 from scapyter.domain.analysis.correlation.input_sum_correlation import (
     InputSumCorrelation,
 )
@@ -55,7 +56,10 @@ class ChosenRegisterAttack:
         data_source: DataSource | str,
         target_factory: Callable[[int], Target],
         key_guesses: Callable[[int], KeyByteGuesses] | None = None,
+        use_gpu: bool = False,
     ):
+        """use_gpu: correlate on the GPU (needs PyTorch with CUDA) in float32.
+        Without a usable GPU the CPU is used and ``gpu_problem`` says why."""
         self._project_file_reader = project_file_reader
         self._data_source = data_source
         # key_guesses(byte_location) -> KeyByteGuesses; default: all 256 values
@@ -68,6 +72,8 @@ class ChosenRegisterAttack:
         #         target_factory=lambda ob: Round2RegisterDeltaByte(ob, round_key_0=recovered_k0),
         #     )
         self._target_factory = target_factory
+        self._use_gpu = use_gpu
+        self.gpu_problem: str | None = None  # why the last run fell back to the CPU
 
     # ------------------------------------------------------------------
     # Convenience constructors for the two common, round-1 cases
@@ -105,14 +111,33 @@ class ChosenRegisterAttack:
             for bit in range(8)
         ]
 
-    @staticmethod
+    def _find_gpu(self):
+        """The torch module if a GPU is wanted and usable, else None."""
+        self.gpu_problem = None
+        if not self._use_gpu:
+            return None
+        try:
+            return usable_gpu()
+        except GpuUnavailable as exc:
+            self.gpu_problem = str(exc)
+            return None
+
     def _byte_result(
-        correlation: InputSumCorrelation, models: list[LeakageModel], byte_location: int
+        self,
+        correlation: InputSumCorrelation,
+        models: list[LeakageModel],
+        byte_location: int,
+        torch,
     ) -> CpaByteResult:
+        try:
+            corr_matrix = correlation.compute(byte_location, torch)
+        except GpuUnavailable as exc:
+            self.gpu_problem = str(exc)
+            corr_matrix = correlation.compute(byte_location)
         return CpaByteResult(
             byte_index=byte_location,
             key_candidates=models[0].key_byte_guesses,
-            corr_matrix=correlation.compute(byte_location),
+            corr_matrix=corr_matrix,
         )
 
     def attack_groups(
@@ -140,6 +165,7 @@ class ChosenRegisterAttack:
         on_progress(done, total) counts batches across all groups; without it
         a tqdm bar is shown per group.
         """
+        torch = self._find_gpu()
         batch_lists = []
         for group in groups:
             trace_range = group.range_parameters.trace_range
@@ -177,7 +203,7 @@ class ChosenRegisterAttack:
                     on_progress(done, total)
 
             results.extend(
-                self._byte_result(correlation, byte_models, b)
+                self._byte_result(correlation, byte_models, b, torch)
                 for b, byte_models in models.items()
             )
         return results
@@ -199,6 +225,7 @@ class ChosenRegisterAttack:
                 "so snapshots are evenly spaced"
             )
 
+        torch = self._find_gpu()
         all_snapshots = []
         for group in groups:
             models = {b: self.build_models(b) for b in group.byte_locations}
@@ -227,7 +254,7 @@ class ChosenRegisterAttack:
                         snapshots_by_byte[b].append(
                             ProgressiveCpaResult(
                                 processed_traces=seen,
-                                byte_result=self._byte_result(correlation, byte_models, b),
+                                byte_result=self._byte_result(correlation, byte_models, b, torch),
                             )
                         )
             all_snapshots.extend(snapshots_by_byte[b] for b in group.byte_locations)

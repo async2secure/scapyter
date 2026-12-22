@@ -350,6 +350,7 @@ class ChosenReport(KeyRecoveryReport):
     groups: tuple[ChosenGroup, ...]  # the groups actually attacked
     range_parameters: RangeParameters  # sample range used; trace range = detection scope
     results: list[CpaByteResult]
+    gpu_problem: str | None = None  # why a use_gpu run used the CPU (not saved)
 
     score_label = "Σ|correlation|"
 
@@ -427,6 +428,7 @@ def run_chosen(
             data_source=config.data_field,
             target_factory=mode.target_factory(config.round_key_bytes),
             key_guesses=config.guesses_for,
+            use_gpu=config.use_gpu,
         )
         results = attack.attack_groups(
             [
@@ -448,6 +450,7 @@ def run_chosen(
         groups=tuple(groups),
         range_parameters=range_parameters,
         results=results,
+        gpu_problem=attack.gpu_problem,
     )
 
 

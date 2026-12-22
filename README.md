@@ -37,6 +37,8 @@ run_gui.bat data\smart-card-project\smart_card_project.sx    # Windows (or doubl
   (round 1, last round, round 2 with K0, AES-256 round 13 with K14). The trace
   blocks for each key byte are detected automatically and can be edited.
   **From file** fills the known key from the file's `key` metadata.
+  For long traces, **Use GPU** speeds up the correlation; it needs an NVIDIA GPU
+  and PyTorch (`pip install "scapyter[gpu]"`), otherwise the CPU is used.
 
 Open files by typing a path, from the **Recent** list, or with **Browse…**
 (click a folder to enter it, click a trace file to open it).
