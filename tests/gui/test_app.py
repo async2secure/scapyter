@@ -327,3 +327,26 @@ def test_key_bytes_can_be_stepped_with_arrows_and_stacked(aes_file):
 
     view.layout.value = "single"
     assert view.byte_select.visible and "Byte 3" in view.detail[0].object
+
+
+def test_loading_a_file_is_announced(aes_file, tmp_path, monkeypatch):
+    from scapyter.gui import app as gui
+
+    shown = []
+    monkeypatch.setattr(gui, "notify", shown.append)
+    project = ScapyterApp().project
+
+    assert not project.load(str(tmp_path / "missing.h5"))
+    assert shown == [] and project.error.visible
+
+    assert project.load(aes_file)
+    assert shown == ["Loaded aes.h5: 600 traces × 60 samples"]
+    assert not project.error.visible
+
+    # opening the same file again after a failed attempt clears the error too
+    project.path_input.value = str(tmp_path / "missing.h5")
+    project._on_load()
+    assert project.load(aes_file)
+    assert len(shown) == 2
+    assert not project.error.visible
+    assert project.path_input.value == aes_file

@@ -275,6 +275,7 @@ def alignment_summary(reader: ResyncedReader) -> str:
 TRACE_SUFFIXES = {".h5", ".hdf5", ".he5", ".sx"}
 RESULTS_SUFFIXES = {".h5", ".hdf5"}
 TRACE_FILE_TYPES = [("Trace files", ["*.h5", "*.hdf5", "*.he5", "*.sx"]), ("All files", ["*"])]
+NOTIFICATION_MS = 4000
 RESULTS_FILE_TYPES = [("Results files", ["*.h5", "*.hdf5"]), ("All files", ["*"])]
 
 
@@ -378,20 +379,32 @@ class FolderBrowser(pn.viewable.Viewer):
         )
 
 
+def notify(text: str) -> None:
+    """Show a short pop-up message, where the page has notifications enabled
+    (the app does; a notebook needs ``pn.extension(notifications=True)``)."""
+    if pn.state.notifications is not None:
+        # onload: a message sent while the page is still being built is lost
+        pn.state.onload(
+            lambda: pn.state.notifications.success(text, duration=NOTIFICATION_MS)
+        )
+
+
 class ProjectPanel(pn.viewable.Viewer):
-    """Choose the trace file: type a path, pick a recent file, or browse."""
+    """Choose the trace file: browse, pick a recent file, or type a path and
+    press Enter. Each opens the file at once."""
 
     def __init__(self, state: ProjectState, **params):
         super().__init__(**params)
         self.state = state
         self.path_input = pn.widgets.TextInput(
-            label="Trace file (.h5)",
+            label="Trace file (.h5): open one, or paste a path and press Enter",
             placeholder="/path/to/traces.h5",
             value=state.file_path,
             sizing_mode="stretch_width",
         )
-        self.load_button = pn.widgets.Button(label="Load", color="primary", align="end", width=100)
-        self.browse_button = pn.widgets.Button(label="Browse…", align="end", width=100)
+        self.browse_button = pn.widgets.Button(
+            label="Open file…", color="primary", align="end", width=120
+        )
         self.recent = pn.widgets.Select(label="Recent", options=[], width=260, align="end")
         self.browser = FolderBrowser(on_pick=self.load)
         self.close_browser = pn.widgets.Button(label="Close", width=100)
@@ -438,7 +451,6 @@ class ProjectPanel(pn.viewable.Viewer):
         )
         self._on_state_timing()
 
-        self.load_button.on_click(self._on_load)
         self.path_input.param.watch(self._on_load, "enter_pressed")
         self.browse_button.on_click(self._on_browse)
         self.close_browser.on_click(self._toggle_browser)
@@ -454,6 +466,13 @@ class ProjectPanel(pn.viewable.Viewer):
             self.error.object = f"Could not load file: {exc}"
             self.error.visible = True
             return False
+        # also when this file was already open, which changes nothing in the state
+        self.error.visible = False
+        self.path_input.value = self.state.file_path
+        notify(
+            f"Loaded {Path(self.state.file_path).name}: "
+            f"{self.state.trace_count:,} traces × {self.state.sample_count:,} samples"
+        )
         return True
 
     def _on_load(self, event=None) -> None:
@@ -576,7 +595,6 @@ class ProjectPanel(pn.viewable.Viewer):
         return pn.Column(
             pn.Row(
                 self.path_input,
-                self.load_button,
                 self.browse_button,
                 self.recent,
                 sizing_mode="stretch_width",
@@ -4098,7 +4116,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--no-browser", action="store_true", help="don't open a browser tab")
     args = parser.parse_args(argv)
 
-    pn.extension("tabulator", sizing_mode="stretch_width")
+    pn.extension("tabulator", notifications=True, sizing_mode="stretch_width")
     pn.serve(
         lambda: ScapyterApp(args.file).__panel__(),
         port=args.port,

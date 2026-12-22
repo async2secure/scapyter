@@ -41,8 +41,9 @@ run_gui.bat data\smart-card-project\smart_card_project.sx    # Windows (or doubl
   NVIDIA GPU and PyTorch (`pip install "scapyter[gpu]"`); **Compute on** overrides
   this.
 
-Open files by typing a path, from the **Recent** list, or with **Browse…**
-(click a folder to enter it, click a trace file to open it).
+Open files with **Open file…**, from the **Recent** list, or by pasting a path
+and pressing Enter. Without a desktop file dialog, an in-app browser opens (click
+a folder to enter it, click a trace file to open it).
 
 Each analysis can **Save config** (JSON, reloadable with **Load config**) and
 **Open as notebook**, which downloads a `.ipynb` that runs the same analysis
