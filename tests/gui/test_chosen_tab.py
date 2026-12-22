@@ -199,3 +199,22 @@ def test_master_key_entered_after_the_run_redraws_results(app):
     assert not tab.message.visible, tab.message.object
     assert "16/16 bytes match" in tab.results[0].object
     assert "Expected K0 (the master key)" in tab.results[0].object
+
+
+def test_known_data_field_follows_mode_and_can_be_changed(app):
+    tab = app.chosen
+    assert tab.data_source.value == "plaintext"
+    assert "key" in tab.data_source.options  # any 16-byte field is offered
+    assert tab.build_config(file_path="x.h5").data_source is None  # mode default
+
+    tab.mode.value = "chosen_ciphertext"
+    assert tab.data_source.value == "ciphertext"
+
+    tab.data_source.value = "plaintext"  # re-detects with the chosen field
+    assert len(tab.groups.value) == 16
+    config = tab.build_config(file_path="x.h5")
+    assert config.data_source == "plaintext" and config.data_field == "plaintext"
+
+    tab.mode.value = "chosen_plaintext"
+    tab.apply_config(config)
+    assert tab.mode.value == "chosen_ciphertext" and tab.data_source.value == "plaintext"

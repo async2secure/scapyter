@@ -388,6 +388,9 @@ class ChosenConfig(AnalysisConfig):
         mode actually recovers is derived from it (and used by key_guesses
         "known"/"known+N").
     key_guesses: which key-byte values to test (see CpaConfig).
+    data_source: metadata field with the known data. None means the mode's
+        own field (plaintext or ciphertext); any other field of 16 bytes per
+        trace can be used instead, e.g. a second ciphertext field.
     """
 
     ANALYSIS: ClassVar[str] = "chosen"
@@ -397,6 +400,7 @@ class ChosenConfig(AnalysisConfig):
     round_key: str | None = None
     known_key: str | None = None
     key_guesses: str = "all"
+    data_source: str | None = None
 
     def __post_init__(self):
         super().__post_init__()
@@ -413,7 +417,7 @@ class ChosenConfig(AnalysisConfig):
         if duplicates:
             raise ValueError(f"key bytes {duplicates} appear in more than one group")
 
-        for name in ("round_key", "known_key"):
+        for name in ("round_key", "known_key", "data_source"):
             value = getattr(self, name)
             if value is not None and value.strip() == "":
                 object.__setattr__(self, name, None)
@@ -440,6 +444,11 @@ class ChosenConfig(AnalysisConfig):
     @property
     def mode_info(self) -> ChosenMode:
         return CHOSEN_MODES[self.mode]
+
+    @property
+    def data_field(self) -> str:
+        """The metadata field read as the known data."""
+        return self.data_source or self.mode_info.data_source.value
 
     @property
     def round_key_bytes(self) -> bytes | None:

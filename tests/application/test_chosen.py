@@ -168,3 +168,32 @@ def test_detection_fails_clearly_without_chosen_blocks(tmp_path, aes_file):
     with H5ProjectFileReader(aes_file) as reader:
         with pytest.raises(ValueError):
             detect_chosen_groups(reader, CHOSEN_MODES["chosen_ciphertext"], Range(0, 600))
+
+
+def test_known_data_can_come_from_another_metadata_field(tmp_path):
+    """The chosen inputs stored under another name are used when data_source names it."""
+    from tests.conftest import _write
+
+    path = make_chosen_file(tmp_path / "chosen.h5", "chosen_plaintext", FIPS_128)
+    # rebuild it with the chosen plaintexts under "chosen_input"
+    with H5ProjectFileReader(path) as reader:
+        batch = reader.get_batch(Range(0, reader.trace_count))
+    metadata = {name: np.asarray(v) for name, v in batch.metadata.items()}
+    metadata["chosen_input"] = metadata.pop("plaintext")
+    metadata["plaintext"] = metadata["ciphertext"]  # random: no chosen blocks
+    renamed = _write(tmp_path / "renamed.h5", np.asarray(batch.traces), metadata)
+
+    config = ChosenConfig(
+        file_path=renamed,
+        mode="chosen_plaintext",
+        data_source="chosen_input",
+        known_key=FIPS_128.hex(),
+        sample_range=(0, 16),
+    )
+    assert config.data_field == "chosen_input"
+    assert config_from_json(config.to_json()) == config
+    report = run_chosen(config)
+    assert bytes(report.recovered_bytes[b] for b in range(16)) == FIPS_128
+
+    # the default field is the mode's own, and a blank one means the same
+    assert ChosenConfig(file_path="x.h5", mode="chosen_ciphertext", data_source=" ").data_field == "ciphertext"

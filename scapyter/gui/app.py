@@ -94,6 +94,7 @@ from scapyter.application.metadata_inspection import (
     describe_columns,
     field_layout,
     format_values,
+    block_layout_problem,
     inspect_metadata,
     layout_problem,
 )
@@ -2090,6 +2091,17 @@ class ChosenTab(KnownKeyRedraw, AnalysisTab):
             value="chosen_plaintext",
             width=380,
         )
+        self.data_source = pn.widgets.Select(
+            label="Known data",
+            options=["plaintext"],
+            value="plaintext",
+            width=160,
+            description=(
+                "Metadata field with the chosen inputs (16 bytes per trace). "
+                "Defaults to the mode's plaintext or ciphertext; pick another "
+                "field if the file stores them under a different name."
+            ),
+        )
         self.round_key = pn.widgets.TextInput(label="Round key", placeholder="hex", width=300)
         self.known_key = KeyInput(state, "Known master key (hex)")
         self.key_guesses = key_guess_input()
@@ -2110,11 +2122,14 @@ class ChosenTab(KnownKeyRedraw, AnalysisTab):
         self.view = KeyRecoveryView(state)
         self._groups_auto = True
         self._setting_groups = False
+        self._setting_data_source = False
         super().__init__(state, **params)
         self.watch_known_key()
         self.batch_size.value = 100
 
         self.mode.param.watch(self._on_mode, "value")
+        self.data_source.param.watch(self._on_data_source, "value")
+        state.param.watch(lambda e: self._refresh_data_sources(), "metadata_layouts")
         self.detect_button.on_click(lambda e: self.detect(force=True))
         self.add_button.on_click(self._on_add)
         self.remove_button.on_click(self._on_remove)
@@ -2129,10 +2144,40 @@ class ChosenTab(KnownKeyRedraw, AnalysisTab):
         if mode.needs_round_key:
             self.round_key.label = f"Round key {mode.round_key_name} (hex)"
         self.mode_note.object = (
-            f"Uses the **{mode.data_source.value}**, recovers **{mode.recovers}**. "
+            f"Uses the **{mode.data_source.value}** by default, recovers **{mode.recovers}**. "
             "The known master key is only used to show ranks."
         )
+        # each mode starts from its own field; changing it re-detects the blocks
+        self._refresh_data_sources(select_default=True)
         if event is not None:
+            self.detect()
+
+    # -- known data ------------------------------------------------------ #
+    def _refresh_data_sources(self, select_default: bool = False) -> None:
+        """Offer the fields with a 16-byte block per trace, the mode's first."""
+        default = CHOSEN_MODES[self.mode.value].data_source.value
+        preferred = list(dict.fromkeys([default, *DATA_SOURCES]))
+        if self.state.loaded:
+            usable = [
+                name for name, layout in self.state.metadata_layouts.items()
+                if block_layout_problem(layout) is None
+            ]
+            # the mode's own field stays listed even if missing: detection explains
+            options = [f for f in preferred if f == default or f in usable]
+            options += sorted(f for f in usable if f not in options)
+        else:
+            options = preferred
+        current = self.data_source.value
+        self._setting_data_source = True
+        try:
+            self.data_source.options = options
+            keep = not select_default and current in options
+            self.data_source.value = current if keep else default
+        finally:
+            self._setting_data_source = False
+
+    def _on_data_source(self, event=None) -> None:
+        if not self._setting_data_source:
             self.detect()
 
     # -- groups ---------------------------------------------------------- #
@@ -2172,16 +2217,19 @@ class ChosenTab(KnownKeyRedraw, AnalysisTab):
         """Fill the table with detected blocks, unless the user edited it."""
         if not self.state.loaded or not (force or self._groups_auto):
             return
+        self._refresh_data_sources()  # a new file may lack the chosen field
         mode = CHOSEN_MODES[self.mode.value]
-        if mode.data_source.value not in self.state.metadata_fields:
+        field = self.data_source.value
+        if field not in self.state.metadata_fields:
             self._set_groups([])
-            self.groups_note.object = f"⚠️ The file has no `{mode.data_source.value}` metadata."
+            self.groups_note.object = f"⚠️ The file has no `{field}` metadata."
             return
         try:
             trace_range, _ = self.ranges.ranges()
             with open_project_file(self.state.file_path) as reader:
                 groups = detect_chosen_groups(
-                    reader, mode, trace_range or Range(0, self.state.trace_count)
+                    reader, mode, trace_range or Range(0, self.state.trace_count),
+                    data_source=field,
                 )
         except ValueError as exc:
             self._set_groups([])
@@ -2210,7 +2258,7 @@ class ChosenTab(KnownKeyRedraw, AnalysisTab):
 
     # -- config ---------------------------------------------------------- #
     def option_widgets(self):
-        return [self.mode, self.round_key, self.known_key.row(), self.key_guesses]
+        return [self.mode, self.data_source, self.round_key, self.known_key.row(), self.key_guesses]
 
     def memory_widgets(self):
         return [self.groups, self.mode, self.key_guesses, self.known_key.text]
@@ -2224,6 +2272,8 @@ class ChosenTab(KnownKeyRedraw, AnalysisTab):
             round_key=(self.round_key.value.strip() or None) if mode.needs_round_key else None,
             known_key=self.known_key.value,
             key_guesses=self.key_guesses.value.strip() or "all",
+            # None keeps configs for the mode's own field as they were
+            data_source=None if self.data_source.value == mode.data_source.value else self.data_source.value,
         )
 
     def config_from_widgets(self) -> ChosenConfig:
@@ -2233,6 +2283,15 @@ class ChosenTab(KnownKeyRedraw, AnalysisTab):
 
     def apply_config(self, config: ChosenConfig) -> None:
         self.mode.value = config.mode
+        # a config may name a field this file lacks; show it, the run explains
+        field = config.data_field
+        self._setting_data_source = True
+        try:
+            if field not in self.data_source.options:
+                self.data_source.options = [*self.data_source.options, field]
+            self.data_source.value = field
+        finally:
+            self._setting_data_source = False
         self.round_key.value = config.round_key or ""
         self.known_key.value = config.known_key
         self.key_guesses.value = config.key_guesses

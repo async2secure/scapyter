@@ -261,6 +261,7 @@ _CHOSEN_TARGETS = {
     "chosen_ciphertext": ("ChosenCiphertextDeltaByte", None),
     "chosen_plaintext_round2": ("Round2RegisterDeltaByte", "round_key_0"),
     "chosen_ciphertext_round13": ("Round13RegisterDeltaByte", "round_key_14"),
+    "chosen_ciphertext_round13_r1": ("Round13RegisterDeltaByteR1", "round_key_14"),
     "chosen_ciphertext_round14": ("ChosenCiphertextDeltaByte", None),
 }
 
@@ -297,7 +298,8 @@ def chosen_notebook(config: ChosenConfig) -> nbformat.NotebookNode:
         group_lines = [
             "# Detect the trace block for each key byte automatically",
             "detected = detect_chosen_groups(",
-            f"    reader, CHOSEN_MODES[{config.mode!r}], range_parameters.trace_range, {detect_key}",
+            f"    reader, CHOSEN_MODES[{config.mode!r}], range_parameters.trace_range, {detect_key},",
+            f"    data_source={config.data_field!r},",
             ")",
             "groups = [",
             "    AttackGroup(",
@@ -318,7 +320,7 @@ def chosen_notebook(config: ChosenConfig) -> nbformat.NotebookNode:
         "from scapyter.application.analysis.models.attack_group import AttackGroup",
         "from scapyter.domain.analysis.correlation.key_ranking import best_guess, key_rank, ranked_candidates",
         f"from scapyter.domain.targets.targets import {target_class}",
-        "from scapyter.domain.value_object import DataSource, KeyByteGuesses",
+        "from scapyter.domain.value_object import KeyByteGuesses",
         "from scapyter.ui.correlation_plotter import CorrelationPlotter",
     ]
     if not config.groups:
@@ -342,7 +344,7 @@ def chosen_notebook(config: ChosenConfig) -> nbformat.NotebookNode:
                 [
                     "attack = ChosenRegisterAttack(",
                     "    project_file_reader=reader,",
-                    f"    data_source=DataSource({mode.data_source.value!r}),",
+                    f"    data_source={config.data_field!r},  # metadata field with the known data",
                     "    target_factory=target_factory,",
                     *(
                         []

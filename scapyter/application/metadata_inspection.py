@@ -130,16 +130,27 @@ def columns_needed(target: str, byte_locations) -> int:
 
 def layout_problem(layout: FieldLayout, target: str, byte_locations) -> str | None:
     """Why ``layout`` can't be the known data, judged without reading values."""
+    return _layout_problem(
+        layout, columns_needed(target, byte_locations), target in FULL_BLOCK_TARGETS
+    )
+
+
+def block_layout_problem(layout: FieldLayout) -> str | None:
+    """Why ``layout`` can't be a chosen-input attack's known data (a whole
+    16-byte block per trace), judged without reading values."""
+    return _layout_problem(layout, 16, full_block=True)
+
+
+def _layout_problem(layout: FieldLayout, needed: int, full_block: bool) -> str | None:
     if not layout.is_integer:
         return f"holds {layout.dtype} values, needs bytes (0-255)"
     if len(layout.shape) != 1:
         if not layout.shape:
             return "has one value per trace, needs a row of bytes"
         return f"has {len(layout.shape)} dimensions per trace, needs one row of bytes"
-    needed = columns_needed(target, byte_locations)
     if layout.width < needed:
         what = "one value" if layout.width == 1 else f"{layout.width} values"
-        reason = "the whole block" if target in FULL_BLOCK_TARGETS else f"byte {needed - 1}"
+        reason = "the whole block" if full_block else f"byte {needed - 1}"
         return f"has {what} per trace, needs {needed} for {reason}"
     return None
 

@@ -341,3 +341,26 @@ class Round13RegisterDeltaByte(Target):
             BMUL[IMC[self.output_byte][row]][s]
             ^ known_part[:, 4 * col + self.output_byte]
         )
+
+
+class Round13RegisterDeltaByteR1(Round13RegisterDeltaByte):
+    """AES-256, chosen ciphertext, K14 known -- the HD(R1, R3) variant.
+
+    For Xilinx bitstream decryption the register is effectively compared with
+    the FIRST round's value R1, so the second cipher round leaks R1 ^ R3, not
+    R2 ^ R3 (Moradi & Schneider, COSADE 2016, Sect. 3.3, Eqs. 6-7). That shifts
+    the additive term from the transformed ciphertext c' = IMC(ISB(ISR(C ^ K14)))
+    used by the R2 ^ R3 attack to the RAW ciphertext byte; the guessed, Sbox part
+    (which recovers K13' = IMC(K13)) is identical. Use it against xilinx_fpga
+    traces with --xilinx-ref first_round, where Round13RegisterDeltaByte fails.
+    """
+
+    def calculate(self, known_data, byte_location, key_guess, meta=None) -> np.ndarray:
+        known_part = self._known_part(known_data)  # c' = R2
+        s = INV_SBOX[known_part[:, byte_location] ^ np.uint8(key_guess)]
+        row = byte_location % 4
+        col = (byte_location // 4 + row) % 4
+        return (
+            BMUL[IMC[self.output_byte][row]][s]
+            ^ known_data[:, 4 * col + self.output_byte]  # raw ciphertext, not c'
+        )

@@ -15,6 +15,7 @@ from scapyter.domain.targets.targets import (
     ChosenCiphertextDeltaByte,
     ChosenPlaintextRegisterDeltaByte,
     Round13RegisterDeltaByte,
+    Round13RegisterDeltaByteR1,
     Round2RegisterDeltaByte,
     Target,
 )
@@ -109,6 +110,20 @@ CHOSEN_MODES: dict[str, ChosenMode] = {
             round_key_name="K14",
             _factory=lambda k14: (
                 lambda ob: Round13RegisterDeltaByte(ob, round_key_14=np.frombuffer(k14, np.uint8))
+            ),
+            _expected=lambda master: bytes(
+                inverse_mix_columns(np.frombuffer(_round_key(master, 13), np.uint8))
+            ),
+        ),
+        ChosenMode(
+            name="chosen_ciphertext_round13_r1",
+            label="Chosen ciphertext, round 13, HD(R1,R3) (AES-256, K14 known, Xilinx)",
+            data_source=DataSource.CIPHERTEXT,
+            recovers="IMC(K13) (equivalent round 13 key)",
+            master_key_length=32,
+            round_key_name="K14",
+            _factory=lambda k14: (
+                lambda ob: Round13RegisterDeltaByteR1(ob, round_key_14=np.frombuffer(k14, np.uint8))
             ),
             _expected=lambda master: bytes(
                 inverse_mix_columns(np.frombuffer(_round_key(master, 13), np.uint8))

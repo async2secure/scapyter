@@ -347,14 +347,17 @@ def detect_chosen_groups(
     trace_range: Range,
     round_key: bytes | None = None,
     min_traces: int = 5,
+    data_source: str | None = None,
 ) -> list[ChosenGroup]:
     """Find the trace blocks of a chosen-input capture and the key bytes each
     one can attack with ``mode``'s target.
 
     The round key only affects *which* bytes vary, not whether they do, so a
-    placeholder is used when it is not known yet.
+    placeholder is used when it is not known yet. ``data_source`` names the
+    metadata field with the known data; None means the mode's own field.
     """
-    known = np.asarray(reader.get_metadata(mode.data_source.value, trace_range))
+    field = data_source or mode.data_source.value
+    known = np.asarray(reader.get_metadata(field, trace_range))
     factory = mode.target_factory(round_key or bytes(16) if mode.needs_round_key else None)
 
     groups = []
@@ -377,7 +380,7 @@ def detect_chosen_groups(
     if not groups:
         raise ValueError(
             f"No trace block lets {mode.label} attack any key byte. "
-            f"Is this a chosen-{mode.data_source.value} data set?"
+            f"Does `{field}` hold chosen inputs?"
         )
     return groups
 
@@ -393,13 +396,14 @@ def run_chosen(
 
         groups = config.groups or tuple(
             detect_chosen_groups(
-                reader, mode, range_parameters.trace_range, config.round_key_bytes
+                reader, mode, range_parameters.trace_range, config.round_key_bytes,
+                data_source=config.data_field,
             )
         )
 
         attack = ChosenRegisterAttack(
             project_file_reader=reader,
-            data_source=mode.data_source,
+            data_source=config.data_field,
             target_factory=mode.target_factory(config.round_key_bytes),
             key_guesses=config.guesses_for,
         )
