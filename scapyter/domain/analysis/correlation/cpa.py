@@ -8,6 +8,10 @@ from scapyter.domain.analysis.correlation.value_objects.trace_statistics import 
 from scapyter.domain.value_object import TraceAndModeledLeakage
 
 
+# A leakage variance below this fraction of its mean square is rounding error
+CONSTANT_LEAKAGE_TOLERANCE = 1e-13
+
+
 class CpaCorrelation(Correlation):
 
     def __init__(self) -> None:
@@ -44,7 +48,13 @@ class CpaCorrelation(Correlation):
         n = trace_statistics.processed_traces
 
         numerator = (self._accXM / n) - np.outer(self._accM / n, mean - self._shift)
-        denominator_inner = self._accM2 / n - (self._accM / n) ** 2
+        mean_square = self._accM2 / n
+        denominator_inner = mean_square - (self._accM / n) ** 2
+        # A guess whose leakage never changes has no correlation. Its covariance
+        # is only rounding noise, which must not be divided by (almost) zero.
+        constant = denominator_inner <= CONSTANT_LEAKAGE_TOLERANCE * mean_square
+        denominator_inner[constant] = 1.0
+        numerator[constant] = 0.0
         denominator = np.sqrt(np.outer(denominator_inner, variance))
 
         # Handling divide-by-zero
