@@ -28,6 +28,7 @@ from scapyter.domain.targets.targets import (
     DecryptRound13HD,
     InverseShiftRowInvSboxOutput,
     InvSboxOutput,
+    InvSboxPreviousTraceHD,
     SboxInputOutputHammingDistance,
     SboxOutput,
     ShiftRowsInvSboxXor,
@@ -43,6 +44,7 @@ from scapyter.domain.value_object import DataSource, KeyByteGuesses, Range, Rang
 TARGETS: dict[str, type[Target]] = {
     "SboxOutput": SboxOutput,
     "InvSboxOutput": InvSboxOutput,
+    "InvSboxPreviousTraceHD": InvSboxPreviousTraceHD,
     "InverseShiftRowInvSboxOutput": InverseShiftRowInvSboxOutput,
     "ShiftRowsInvSboxXor": ShiftRowsInvSboxXor,
     "SboxInputOutputHammingDistance": SboxInputOutputHammingDistance,
@@ -53,6 +55,7 @@ TARGETS: dict[str, type[Target]] = {
 TARGET_FORMULAS: dict[str, str] = {
     "SboxOutput": "SB(PT ^ KEY)",
     "InvSboxOutput": "ISB(CT ^ KEY)",
+    "InvSboxPreviousTraceHD": "ISB(CT ^ KEY) ^ ISB(CT_prev ^ KEY)   [CT_prev = previous trace]",
     "InverseShiftRowInvSboxOutput": "ISB(ISR(CT) ^ KEY)",
     "ShiftRowsInvSboxXor": "SR(CT) ^ ISB(CT ^ KEY)",
     "SboxInputOutputHammingDistance": "(PT ^ KEY) ^ SB(PT ^ KEY)",

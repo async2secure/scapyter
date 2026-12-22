@@ -12,6 +12,7 @@ from nbformat.v4 import new_code_cell, new_markdown_cell, new_notebook
 
 from scapyter.application.config import (
     KEYED_TARGETS,
+    TARGETS,
     AnalysisConfig,
     ChosenConfig,
     CpaConfig,
@@ -41,6 +42,26 @@ def _target_definition_cells(name: str) -> list:
     return [
         new_markdown_cell(f"Custom target `{name}`, as defined in the scapyter GUI."),
         new_code_cell(source.rstrip("\n")),
+    ]
+
+
+def _uses_previous_trace(name: str) -> bool:
+    return name in TARGETS and TARGETS[name].uses_previous_trace
+
+
+def _previous_trace_imports(name: str) -> list[str]:
+    if not _uses_previous_trace(name):
+        return []
+    return ["from scapyter.domain.repository.previous_trace_reader import PreviousTraceReader"]
+
+
+def _previous_trace_lines(config) -> list[str]:
+    if not _uses_previous_trace(config.target):
+        return []
+    return [
+        "# the target also needs the known data of the trace captured before each one",
+        f"reader = PreviousTraceReader(reader, {config.data_source!r})",
+        "",
     ]
 
 
@@ -198,6 +219,7 @@ def cpa_notebook(config: CpaConfig) -> nbformat.NotebookNode:
                     "from scapyter.domain.analysis.correlation.value_objects.correlation_functions import CorrelationFunction",
                     f"from scapyter.domain.leakage_functions.leakage_functions import {config.leakage_function}",
                     "from scapyter.domain.leakage_model.leakage_model import LeakageModel",
+                    *_previous_trace_imports(config.target),
                     *_target_imports(config.target),
                     "from scapyter.domain.value_object import KeyByteGuesses",
                     "from scapyter.ui.correlation_plotter import CorrelationPlotter",
@@ -208,6 +230,7 @@ def cpa_notebook(config: CpaConfig) -> nbformat.NotebookNode:
         new_code_cell(
             "\n".join(
                 [
+                    *_previous_trace_lines(config),
                     f"byte_locations = {list(config.byte_locations)!r}",
                     "",
                     *round_key_lines,
@@ -568,6 +591,7 @@ def snr_notebook(config: SnrConfig) -> nbformat.NotebookNode:
                     "from scapyter.domain.analysis.snr.accumulator import SnrAccumulator",
                     f"from scapyter.domain.leakage_functions.leakage_functions import {config.leakage_function}",
                     "from scapyter.domain.progress_range.progress_range import get_progress_batch",
+                    *_previous_trace_imports(config.target),
                     *_target_imports(config.target),
                 ],
             )
@@ -576,6 +600,7 @@ def snr_notebook(config: SnrConfig) -> nbformat.NotebookNode:
         new_code_cell(
             "\n".join(
                 [
+                    *_previous_trace_lines(config),
                     f"known_key = bytes.fromhex({config.known_key_bytes.hex()!r})",
                     f"byte_locations = {list(config.byte_locations)!r}",
                     f"target = {config.target}()",

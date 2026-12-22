@@ -243,6 +243,15 @@ class ResyncedReader(ProjectFileReader):
         block = self.source.get_metadata(name, Range(int(rows[0]), int(rows[-1]) + 1))
         return np.asarray(block)[rows - rows[0]]
 
+    def get_previous_metadata(self, name: str, trace_range: Range) -> np.ndarray:
+        """As ``H5ProjectFileReader.get_previous_metadata``: the trace captured
+        before, even if the alignment dropped that one."""
+        rows = self._rows(trace_range)
+        if len(rows) == 0:
+            return self.source.get_previous_metadata(name, Range(0, 0))
+        block = self.source.get_previous_metadata(name, Range(int(rows[0]), int(rows[-1]) + 1))
+        return block[rows - rows[0]]
+
     # -- traces ------------------------------------------------------------ #
     def get_single_batch(self, index: int, sample_range: Range | None = None) -> Batch:
         return self.get_batch(Range(index, index + 1), sample_range)

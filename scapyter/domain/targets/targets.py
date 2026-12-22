@@ -36,6 +36,11 @@ class _KnownPartCache:
 
 class Target(ABC):
 
+    # True if the target also needs the known data of the trace captured just
+    # before. ``known_data`` then has shape (traces, bytes, 2), see
+    # ``PreviousTraceReader``: [..., 0] is the trace's own, [..., 1] the previous.
+    uses_previous_trace = False
+
     @abstractmethod
     def calculate(
         self,
@@ -59,6 +64,34 @@ class InvSboxOutput(Target):
         sliced_data = known_data[:, byte_location]
         state = sliced_data ^ key_guess
         return INV_SBOX[state]
+
+
+class InvSboxPreviousTraceHD(Target):
+    """Distance between the inverse S-box outputs of two consecutive traces:
+
+        ISB(CT ^ KEY) ^ ISB(CT_previous ^ KEY)
+
+    For (pipelined) AES hardware whose register still holds the value of the
+    previous ciphertext when the current one overwrites it. The traces must be
+    in the order they were captured, one encryption per trace.
+    """
+
+    uses_previous_trace = True
+
+    def calculate(
+        self,
+        known_data: np.ndarray,
+        byte_location: int,
+        key_guess: int,
+        meta: dict[str, np.ndarray] | None = None,
+    ) -> np.ndarray:
+        if known_data.ndim != 3:
+            raise ValueError(
+                "InvSboxPreviousTraceHD needs the previous trace's data too: "
+                "read the traces through a PreviousTraceReader"
+            )
+        outputs = INV_SBOX[known_data[:, byte_location] ^ key_guess]
+        return outputs[:, 0] ^ outputs[:, 1]
 
 
 class InverseShiftRowInvSboxOutput(Target):

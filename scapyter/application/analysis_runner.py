@@ -64,6 +64,7 @@ from scapyter.domain.analysis.tvla.service import TvlaService
 from scapyter.domain.leakage_model.leakage_model import LeakageModel
 from scapyter.domain.progress import ProgressCallback, track
 from scapyter.domain.progress_range.progress_range import get_progress_batch
+from scapyter.domain.repository.previous_trace_reader import PreviousTraceReader
 from scapyter.domain.signal_processing.filters import (
     FilterSpec,
     SpectrumAccumulator,
@@ -210,6 +211,14 @@ def snr_labels(config: SnrConfig, known_data: np.ndarray, byte_location: int) ->
     return np.asarray(leakage.calculate(values)).astype(np.int64)
 
 
+def _reader_for_target(reader, config: "CpaConfig | SnrConfig"):
+    """``reader``, adding the previous trace's known data if the target needs it."""
+    target_class = TARGETS.get(config.target)
+    if target_class is not None and target_class.uses_previous_trace:
+        return PreviousTraceReader(reader, config.data_source)
+    return reader
+
+
 def run_snr(
     config: SnrConfig,
     on_progress: ProgressCallback | None = None,
@@ -226,6 +235,7 @@ def run_snr(
             progress_steps=range_parameters.trace_range.count,
             trace_range=range_parameters.trace_range,
         )
+        reader = _reader_for_target(reader, config)
         accumulators = {b: SnrAccumulator() for b in config.byte_locations}
         for batch_range in track(batches, desc="SNR", on_progress=on_progress):
             batch = reader.get_batch(batch_range, sample_range=range_parameters.sample_range)
@@ -329,7 +339,9 @@ def run_cpa(
         )
 
         service = MultiCorrelationService(
-            trace_batch_service=TraceBatchService(range_parameters, reader),
+            trace_batch_service=TraceBatchService(
+                range_parameters, _reader_for_target(reader, config)
+            ),
             data_source=config.data_source,  # any metadata field
         )
         results = service.run(

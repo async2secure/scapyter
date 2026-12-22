@@ -118,6 +118,18 @@ class H5ProjectFileReader(ProjectFileReader):
             )
         return self._map[name][trace_range.start : trace_range.end]
 
+    def get_previous_metadata(self, name: str, trace_range: Range) -> np.ndarray:
+        """The metadata of the trace captured before each trace of the range.
+
+        The file's first trace has none; it gets the bytes 0, 1, 2, ...
+        """
+        start = max(trace_range.start - 1, 0)
+        rows = np.asarray(self.get_metadata(name, Range(start, max(trace_range.end - 1, start))))
+        if trace_range.start > 0 or trace_range.end <= trace_range.start:
+            return rows
+        first = np.arange(int(np.prod(rows.shape[1:]))).reshape(1, *rows.shape[1:])
+        return np.concatenate([first.astype(rows.dtype), rows])
+
     def metadata_layout(self, name: str) -> tuple[str, tuple[int, ...], np.dtype]:
         """(name stored in the file, shape per trace, dtype) of a metadata
         field, without reading it."""

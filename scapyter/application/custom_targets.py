@@ -130,7 +130,8 @@ def _check(target_class: type) -> None:
             "a target must be created without arguments."
         ) from None
     rng = np.random.default_rng(0)
-    known_data = rng.integers(0, 256, (TEST_ROWS, 16), dtype=np.uint8)
+    shape = (TEST_ROWS, 16, 2) if target_class.uses_previous_trace else (TEST_ROWS, 16)
+    known_data = rng.integers(0, 256, shape, dtype=np.uint8)
     for byte_location in (0, 15):
         for key_guess in (0x00, 0x2B, 0xFF):
             try:
