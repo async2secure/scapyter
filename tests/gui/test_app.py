@@ -293,3 +293,37 @@ def test_known_key_change_needs_a_run_when_guesses_depend_on_it(aes_file):
     assert tab.message.alert_type == "warning"
     assert "run again" in tab.message.object
     assert tab.report.config.known_key == KEY.hex()
+
+
+def test_key_bytes_can_be_stepped_with_arrows_and_stacked(aes_file):
+    app = ScapyterApp(aes_file)
+    tab = app.cpa
+    view = tab.view
+    tab.byte_locations.value = [0, 3, 7]
+    tab.known_key.value = KEY.hex()
+    run(tab)
+    assert view.byte_select.value == 0
+    assert view.previous_byte.disabled and not view.next_byte.disabled
+
+    view.next_byte.clicks += 1
+    assert view.byte_select.value == 3 and "Byte 3" in view.detail[0].object
+    assert not view.previous_byte.disabled
+    view.next_byte.clicks += 1
+    assert view.byte_select.value == 7 and view.next_byte.disabled
+    view.step_byte(1)  # past the end: stays
+    assert view.byte_select.value == 7
+    view.previous_byte.clicks += 1
+    assert view.byte_select.value == 3
+
+    view.layout.value = "stacked"
+    assert not view.byte_select.visible and not view.next_byte.visible
+    assert len(view.detail) == 2
+    fig = view.detail[1].object
+    assert "all bytes (stacked)" in fig.title.text
+    assert sorted(fig.yaxis[0].major_label_overrides.values()) == ["0", "3", "7"]
+    labels = set(fig.renderers[0].data_source.data["label"])
+    assert "byte 7: best 0x%02X" % KEY[7] in labels
+    assert "byte 0: other guesses" in labels
+
+    view.layout.value = "single"
+    assert view.byte_select.visible and "Byte 3" in view.detail[0].object

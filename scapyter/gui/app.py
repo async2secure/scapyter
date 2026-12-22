@@ -107,6 +107,7 @@ from scapyter.domain.value_object import Range
 from scapyter.gui.plotting import (
     RangeSelector,
     correlation_figure,
+    correlation_stack_figure,
     frequency_unit,
     histogram_figure,
     peak_correlation_figure,
@@ -116,6 +117,7 @@ from scapyter.gui.plotting import (
     trace_figure,
     tvla_figure,
 )
+from scapyter.gui import native_dialog
 from scapyter.gui.recent_files import add_recent, load_recent
 from scapyter.gui.time_axis import TimeAxis, format_time, parse_time
 from scapyter.gui.trace_source import FileTraceSource
@@ -265,14 +267,36 @@ def alignment_summary(reader: ResyncedReader) -> str:
 
 
 TRACE_SUFFIXES = {".h5", ".hdf5", ".he5", ".sx"}
+RESULTS_SUFFIXES = {".h5", ".hdf5"}
+TRACE_FILE_TYPES = [("Trace files", ["*.h5", "*.hdf5", "*.he5", "*.sx"]), ("All files", ["*"])]
+RESULTS_FILE_TYPES = [("Results files", ["*.h5", "*.hdf5"]), ("All files", ["*"])]
+
+
+async def pick_file(mode: str, title: str, start: str, file_types, fallback=None):
+    """Ask for a file with the desktop's own dialog.
+
+    Returns the path, or None if the user cancelled. When no desktop dialog
+    can be shown here (e.g. the GUI is served from a headless machine),
+    calls ``fallback()`` (e.g. to show the in-app browser) and returns None.
+    """
+    try:
+        return await native_dialog.choose_file(
+            mode, title=title, start=start or Path.cwd(), file_types=file_types
+        )
+    except native_dialog.NoNativeDialog:
+        if fallback is not None:
+            fallback()
+        return None
 
 
 class FolderBrowser(pn.viewable.Viewer):
-    """Click a folder to open it, click a trace file to load it."""
+    """Click a folder to open it, click a file to pick it."""
 
-    def __init__(self, on_pick, **params):
+    def __init__(self, on_pick, suffixes=TRACE_SUFFIXES, kind: str = "trace", **params):
         super().__init__(**params)
         self._on_pick = on_pick
+        self.suffixes = {s.lower() for s in suffixes}
+        self.kind = kind
         self.folder = Path.cwd()
         self.location = pn.widgets.TextInput(label="Folder", sizing_mode="stretch_width")
         self.up_button = pn.widgets.Button(label="⬆ Up", width=80, align="end")
@@ -306,7 +330,7 @@ class FolderBrowser(pn.viewable.Viewer):
             for c in children
             if c.is_file()
             and not c.name.startswith(".")
-            and (self.show_all.value or c.suffix.lower() in TRACE_SUFFIXES)
+            and (self.show_all.value or c.suffix.lower() in self.suffixes)
         ]
         options = {f"📁 {d.name}/": str(d) for d in dirs}
         options |= {f"📄 {f.name}": str(f) for f in files}
@@ -319,7 +343,9 @@ class FolderBrowser(pn.viewable.Viewer):
         finally:
             self._listing = False
         self.message.object = (
-            "" if files else "_No trace files here. Tick “Show all files” to see everything._"
+            ""
+            if files
+            else f"_No {self.kind} files here. Tick “Show all files” to see everything._"
         )
 
     def _on_entry(self, event) -> None:
@@ -408,7 +434,7 @@ class ProjectPanel(pn.viewable.Viewer):
 
         self.load_button.on_click(self._on_load)
         self.path_input.param.watch(self._on_load, "enter_pressed")
-        self.browse_button.on_click(self._toggle_browser)
+        self.browse_button.on_click(self._on_browse)
         self.close_browser.on_click(self._toggle_browser)
         self.recent.param.watch(self._on_recent, "value")
         # Reflect loads from anywhere (e.g. loading a config switches files)
@@ -511,6 +537,25 @@ class ProjectPanel(pn.viewable.Viewer):
         if getattr(self, "_updating_recent", False) or not event.new:
             return
         self.load(event.new)
+
+    async def _on_browse(self, event=None) -> None:
+        """Pick a trace file with the desktop's dialog (in-app browser if none)."""
+        if self.browser_panel.visible:  # the in-app browser is open: close it
+            self._toggle_browser()
+            return
+        self.browse_button.disabled = True
+        try:
+            path = await pick_file(
+                "open",
+                "Open trace file",
+                self.path_input.value.strip() or self.state.file_path,
+                TRACE_FILE_TYPES,
+                fallback=self._toggle_browser,
+            )
+        finally:
+            self.browse_button.disabled = False
+        if path:
+            self.load(path)
 
     def _toggle_browser(self, event=None) -> None:
         showing = not self.browser_panel.visible
@@ -1131,6 +1176,27 @@ class AnalysisTab(pn.viewable.Viewer):
             label="Save results", width=130, align="end", disabled=True
         )
         self.load_results = pn.widgets.Button(label="Load results", width=130, align="end")
+        self.browse_results = pn.widgets.Button(
+            label="Browse…", width=100, align="end",
+            description="Choose a saved results file and load it",
+        )
+        self.save_results_as = pn.widgets.Button(
+            label="Save as…", width=110, align="end", disabled=True,
+            description="Choose where to save the results",
+        )
+        self.results_browser = FolderBrowser(
+            on_pick=self._on_results_picked, suffixes=RESULTS_SUFFIXES, kind="results"
+        )
+        self.close_results_browser = pn.widgets.Button(label="Close", width=100)
+        self.close_results_browser.on_click(self._toggle_results_browser)
+        self.results_browser_panel = pn.Column(
+            self.results_browser,
+            self.close_results_browser,
+            visible=False,
+            sizing_mode="stretch_width",
+        )
+        self.browse_results.on_click(self._on_browse_results)
+        self.save_results_as.on_click(self._on_save_results_as)
         self._results_path_auto = True
         self._setting_results_path = False
         self.results_path.param.watch(self._on_results_path_edited, "value")
@@ -1290,6 +1356,63 @@ class AnalysisTab(pn.viewable.Viewer):
         note = " (replaced the existing file)" if existed else ""
         self._show_message(f"Results saved to `{saved}` ({size}){note}.", "success")
 
+    def _results_start(self) -> str:
+        return self.results_path.value.strip() or self.default_results_path() or str(Path.cwd())
+
+    async def _on_browse_results(self, event=None) -> None:
+        """Pick a saved results file (desktop dialog, else in-app browser) and load it."""
+        if self.results_browser_panel.visible:
+            self._toggle_results_browser()
+            return
+        self.browse_results.disabled = True
+        try:
+            path = await pick_file(
+                "open", "Load results", self._results_start(), RESULTS_FILE_TYPES,
+                fallback=self._toggle_results_browser,
+            )
+        finally:
+            self.browse_results.disabled = False
+        if path:
+            self._on_results_picked(path)
+
+    def _toggle_results_browser(self, event=None) -> None:
+        showing = not self.results_browser_panel.visible
+        if showing:
+            start = Path(self._results_start()).expanduser()
+            folder = start if start.is_dir() else start.parent
+            if folder.is_dir():
+                self.results_browser.open_folder(folder)
+        self.results_browser_panel.visible = showing
+
+    def _on_results_picked(self, path: str) -> None:
+        self.results_browser_panel.visible = False
+        self._results_path_auto = False
+        self._set_results_path(path)
+        self._on_load_results()
+
+    async def _on_save_results_as(self, event=None) -> None:
+        if self.report is None:
+            self._show_message("Run the analysis (or load results) first.", "warning")
+            return
+        self.save_results_as.disabled = True
+        try:
+            path = await pick_file(
+                "save", "Save results", self._results_start(), RESULTS_FILE_TYPES,
+                fallback=lambda: self._show_message(
+                    "No file dialog is available here: type the file name in "
+                    "“Results file” and press Save results.",
+                    "info",
+                ),
+            )
+        finally:
+            self.save_results_as.disabled = False
+        if path:
+            if not Path(path).suffix:
+                path += ".h5"
+            self._results_path_auto = False
+            self._set_results_path(path)
+            self._on_save_results()
+
     def _on_load_results(self, event=None) -> None:
         path = self.results_path.value.strip()
         if not path:
@@ -1332,6 +1455,7 @@ class AnalysisTab(pn.viewable.Viewer):
         self.results.clear()
         self.show_report(report)
         self.save_results.disabled = False
+        self.save_results_as.disabled = False
         self._results_path_auto = False
         self._set_results_path(path)
         self._show_message(f"Loaded results from `{path}`.{note}", "warning" if note else "success")
@@ -1378,6 +1502,7 @@ class AnalysisTab(pn.viewable.Viewer):
         self.report = report
         self.message.visible = False
         self.save_results.disabled = False
+        self.save_results_as.disabled = False
         self.show_report(report)
 
     async def run_job(self, label: str, job, on_success) -> None:
@@ -1446,10 +1571,16 @@ class AnalysisTab(pn.viewable.Viewer):
         )
 
     def results_row(self):
-        return pn.Row(
-            self.results_path,
-            self.save_results,
-            self.load_results,
+        return pn.Column(
+            pn.Row(
+                self.results_path,
+                self.browse_results,
+                self.load_results,
+                self.save_results,
+                self.save_results_as,
+                sizing_mode="stretch_width",
+            ),
+            self.results_browser_panel,
             sizing_mode="stretch_width",
         )
 
@@ -1520,9 +1651,47 @@ class KeyRecoveryView:
     def __init__(self, state: ProjectState | None = None):
         self.state = state
         self.byte_select = pn.widgets.Select(label="Show byte", options=[], width=120)
+        self.previous_byte = pn.widgets.Button(
+            label="◀", width=45, align="end", description="Previous byte"
+        )
+        self.next_byte = pn.widgets.Button(
+            label="▶", width=45, align="end", description="Next byte"
+        )
+        self.layout = pn.widgets.RadioButtonGroup(
+            options={"Single byte": "single", "Stacked (all bytes)": "stacked"},
+            value="single",
+            align="end",
+        )
         self.detail = pn.Column(sizing_mode="stretch_width")
         self.report: KeyRecoveryReport | None = None
         self.byte_select.param.watch(self._show_byte, "value")
+        self.previous_byte.on_click(lambda event: self.step_byte(-1))
+        self.next_byte.on_click(lambda event: self.step_byte(1))
+        self.layout.param.watch(self._show_byte, "value")
+
+    def controls(self):
+        return pn.Row(self.previous_byte, self.byte_select, self.next_byte, self.layout)
+
+    def step_byte(self, step: int) -> None:
+        """Show the previous (-1) or next (+1) byte of the report."""
+        options = list(self.byte_select.options)
+        if not options or self.byte_select.value not in options:
+            return
+        i = options.index(self.byte_select.value) + step
+        if 0 <= i < len(options):
+            self.byte_select.value = options[i]
+
+    def _update_navigation(self) -> None:
+        options = list(self.byte_select.options)
+        single = self.layout.value == "single"
+        i = options.index(self.byte_select.value) if self.byte_select.value in options else -1
+        for widget in (self.previous_byte, self.byte_select, self.next_byte):
+            widget.visible = single
+        self.previous_byte.disabled = i <= 0
+        self.next_byte.disabled = i < 0 or i >= len(options) - 1
+
+    def _time_axis(self):
+        return self.state.time_axis() if self.state is not None else None
 
     def show(self, report: KeyRecoveryReport, extra_summary: str = "") -> list:
         self.report = report
@@ -1537,13 +1706,19 @@ class KeyRecoveryView:
         return [
             pn.pane.Markdown(summary),
             pn.pane.DataFrame(rank_table(report), index=False, sizing_mode="stretch_width"),
-            self.byte_select,
+            self.controls(),
             self.detail,
         ]
 
     def _show_byte(self, event=None) -> None:
+        self._update_navigation()
         report = self.report
-        if report is None or self.byte_select.value is None:
+        if report is None:
+            return
+        if self.layout.value == "stacked":
+            self._show_stacked()
+            return
+        if self.byte_select.value is None:
             return
         result = report.result_for(self.byte_select.value)
         key = report.expected_key
@@ -1556,7 +1731,7 @@ class KeyRecoveryView:
             report.sample_start,
             best_key=best,
             known_key=known,
-            time_axis=self.state.time_axis() if self.state is not None else None,
+            time_axis=self._time_axis(),
         )
         corr_fig.title.text = f"{report.score_label} vs sample"
         corr_fig.yaxis.axis_label = report.score_label
@@ -1573,6 +1748,31 @@ class KeyRecoveryView:
             pn.pane.Markdown(f"Byte {result.byte_index}: {legend}"),
             pn.pane.Bokeh(corr_fig, sizing_mode="stretch_width"),
             pn.pane.Bokeh(peak_fig, sizing_mode="stretch_width"),
+        ]
+
+    def _show_stacked(self) -> None:
+        report = self.report
+        key = report.expected_key
+        rows = []
+        for result in sorted(report.results, key=lambda r: r.byte_index):
+            rows.append(
+                dict(
+                    byte=result.byte_index,
+                    corr_matrix=result.corr_matrix,
+                    key_candidates=list(result.key_candidates),
+                    best_key=ranked_candidates(result)[0][0],
+                    known_key=None if key is None else key[result.byte_index],
+                )
+            )
+        fig, _ = correlation_stack_figure(
+            rows, report.sample_start, score_label=report.score_label, time_axis=self._time_axis()
+        )
+        legend = "red = best guess, grey = range of the other guesses" + (
+            ", green = known key (when not the best)" if key is not None else ""
+        )
+        self.detail[:] = [
+            pn.pane.Markdown(f"All {len(rows)} bytes on one scale: {legend}"),
+            pn.pane.Bokeh(fig, sizing_mode="stretch_width"),
         ]
 
 

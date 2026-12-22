@@ -630,6 +630,77 @@ def correlation_figure(
     return fig, lines
 
 
+def correlation_stack_figure(
+    rows: Sequence[dict],
+    sample_start: int,
+    *,
+    score_label: str = "Correlation",
+    height: int | None = None,
+    time_axis: TimeAxis | None = None,
+):
+    """Correlation vs sample for several key bytes, each on its own baseline.
+
+    ``rows`` has one dict per byte: ``byte``, ``corr_matrix`` (guesses x
+    samples), ``key_candidates``, ``best_key`` and ``known_key`` (or None).
+    Each byte shows its best guess (red), the known key (green) and a grey
+    min/max envelope of the other guesses. All bytes share one vertical
+    scale, so their peaks can be compared; byte order is top to bottom.
+    """
+    lines, colors, alphas, widths, labels, baselines = [], [], [], [], [], []
+    spans = []
+    for row in rows:
+        corr = np.asarray(row["corr_matrix"], dtype=np.float64)
+        candidates = list(row["key_candidates"])
+        highlighted = {row["best_key"], row.get("known_key")}
+        others = [i for i, k in enumerate(candidates) if k not in highlighted]
+        best = corr[candidates.index(row["best_key"])]
+        known = row.get("known_key")
+        entry = []
+        if others:
+            entry.append((corr[others].min(axis=0), "#999999", 0.6, 1.0, f"byte {row['byte']}: other guesses"))
+            entry.append((corr[others].max(axis=0), "#999999", 0.6, 1.0, f"byte {row['byte']}: other guesses"))
+        if known is not None and known != row["best_key"] and known in candidates:
+            entry.append((corr[candidates.index(known)], "#2ca02c", 1.0, 1.5, f"byte {row['byte']}: known 0x{known:02X}"))
+        entry.append((best, "#d62728", 1.0, 1.5, f"byte {row['byte']}: best 0x{row['best_key']:02X}"))
+        spans.append(np.ptp(np.vstack([e[0] for e in entry])) if entry else 0.0)
+        lines.append(entry)
+
+    step = 1.15 * max([s for s in spans if np.isfinite(s)] + [1e-12])
+    ys = []
+    for i, (row, entry) in enumerate(zip(rows, lines)):
+        centre = np.median(np.vstack([e[0] for e in entry]))
+        offset = -i * step
+        baselines.append(offset)
+        for values, color, alpha, width, label in entry:
+            ys.append(values - centre + offset)
+            colors.append(color)
+            alphas.append(alpha)
+            widths.append(width)
+            labels.append(label)
+    ys = np.asarray(ys)
+    n_samples = ys.shape[1] if ys.size else 1
+    fig = _base_figure(
+        f"{score_label} vs sample, all bytes (stacked)",
+        sample_start,
+        sample_start + n_samples,
+        _padded_range(ys) if ys.size else (-1.0, 1.0),
+        "Byte",
+        height or max(300, 60 * len(rows) + 120),
+        time_axis,
+    )
+    zoomable = ZoomableLines(
+        fig, ys, sample_start, colors=colors, alphas=alphas, widths=widths, labels=labels
+    )
+    fig.add_tools(
+        HoverTool(renderers=[zoomable.renderer], tooltips=[("", "@label")], line_policy="nearest")
+    )
+    fig.yaxis.ticker = sorted(baselines)
+    fig.yaxis.major_label_overrides = {
+        float(b): str(row["byte"]) for b, row in zip(baselines, rows)
+    }
+    return fig, zoomable
+
+
 def peak_correlation_figure(
     peaks: np.ndarray,
     key_candidates: Sequence[int],

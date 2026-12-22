@@ -176,3 +176,29 @@ def test_zoom_limit_and_plain_sample_numbers():
     assert fig.xaxis[0].formatter.use_scientific is False
     tiny, _ = trace_figure(np.zeros((1, 5)), [0], 0)
     assert tiny.x_range.min_interval == 5
+
+
+def test_correlation_stack_figure_puts_each_byte_on_its_own_baseline():
+    from scapyter.gui.plotting import correlation_stack_figure
+
+    rng = np.random.default_rng(0)
+    rows = []
+    for byte, best in ((0, 5), (1, 9)):
+        corr = rng.normal(scale=0.05, size=(16, 200))
+        corr[best, 100] = 0.9
+        rows.append(dict(byte=byte, corr_matrix=corr, key_candidates=list(range(16)),
+                         best_key=best, known_key=3))
+    fig, lines = correlation_stack_figure(rows, 50)
+    data = lines.source.data
+    # per byte: other-guess min and max, known (not best), best
+    assert data["label"] == [
+        "byte 0: other guesses", "byte 0: other guesses", "byte 0: known 0x03", "byte 0: best 0x05",
+        "byte 1: other guesses", "byte 1: other guesses", "byte 1: known 0x03", "byte 1: best 0x09",
+    ]
+    ticks = fig.yaxis[0].ticker.ticks
+    assert len(ticks) == 2
+    top, bottom = max(ticks), min(ticks)
+    assert fig.yaxis[0].major_label_overrides == {top: "0", bottom: "1"}
+    best0, best1 = np.asarray(data["ys"][3]), np.asarray(data["ys"][7])
+    assert best0.max() > best1.max()  # byte 0 drawn above byte 1
+    assert fig.x_range.start == 50 and fig.x_range.end == 250

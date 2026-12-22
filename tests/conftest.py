@@ -91,6 +91,8 @@ def jitter_file(tmp_path_factory):
 def _isolated_config_dir(tmp_path, monkeypatch):
     """Keep the GUI's recent-files list out of the real home directory."""
     monkeypatch.setenv("SCAPYTER_CONFIG_DIR", str(tmp_path / "scapyter-config"))
+    # never pop up desktop file dialogs during tests
+    monkeypatch.setenv("SCAPYTER_NATIVE_DIALOGS", "0")
 
 
 EXAMPLE_CHOSEN_FILE = "examples/chosen_plaintext_analysis/aes128_perbyte.h5"
