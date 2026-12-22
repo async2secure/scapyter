@@ -27,6 +27,7 @@ import io
 import threading
 import time
 from dataclasses import replace
+from html import escape
 from pathlib import Path
 
 import numpy as np
@@ -3870,6 +3871,58 @@ class CustomTargetsTab(pn.viewable.Viewer):
         )
 
 
+_COPY_ICON = (
+    '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" '
+    'stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{}</svg>'
+)
+_COPY_SHAPE = _COPY_ICON.format(
+    '<rect x="9" y="9" width="12" height="12" rx="2"/>'
+    '<path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/>'
+)
+_COPIED_SHAPE = _COPY_ICON.format('<path d="M5 12l5 5L20 7"/>')
+
+# Runs in the browser, on the click itself: browsers may refuse clipboard access
+# after a round trip to Python. navigator.clipboard only exists on localhost and
+# https, so the app opened from another machine needs the textarea.
+_COPY_SCRIPT = """
+const button = this, text = button.dataset.copy;
+const done = () => {
+  button.classList.add('copied');
+  button.children[0].style.display = 'none';
+  button.children[1].style.display = '';
+  setTimeout(() => {
+    button.classList.remove('copied');
+    button.children[0].style.display = '';
+    button.children[1].style.display = 'none';
+  }, 1200);
+};
+const fallback = () => {
+  const area = document.createElement('textarea');
+  area.value = text;
+  area.style.position = 'fixed';
+  area.style.opacity = '0';
+  document.body.appendChild(area);
+  area.select();
+  if (document.execCommand('copy')) done();
+  area.remove();
+};
+if (navigator.clipboard) navigator.clipboard.writeText(text).then(done, fallback);
+else fallback();
+"""
+
+
+def copy_button_html(text: str, label: str) -> str:
+    """An icon button for an HTML table cell that copies ``text``."""
+    return (
+        f'<button type="button" title="{escape(label)}" aria-label="{escape(label)}" '
+        f'data-copy="{escape(text)}" onclick="{escape(_COPY_SCRIPT)}" '
+        'style="border:0;background:none;color:inherit;cursor:pointer;padding:0 4px;'
+        'line-height:0;vertical-align:middle">'
+        f'<span>{_COPY_SHAPE}</span><span style="display:none;color:#2ca02c">{_COPIED_SHAPE}</span>'
+        "</button>"
+    )
+
+
 class KeyScheduleTab(pn.viewable.Viewer):
     """Expand an AES-128/256 key (or a recovered round key) into every round key."""
 
@@ -3886,9 +3939,10 @@ class KeyScheduleTab(pn.viewable.Viewer):
         )
         self.message = pn.pane.Alert(visible=False, sizing_mode="stretch_width")
         self.table = pn.widgets.Tabulator(
-            pd.DataFrame(columns=["Round", "Round key"]),
+            pd.DataFrame(columns=["Round", "Round key", "Copy"]),
             show_index=False,
             disabled=True,
+            formatters={"Copy": {"type": "html"}},
             visible=False,
             layout="fit_data_table",
         )
@@ -3945,6 +3999,8 @@ class KeyScheduleTab(pn.viewable.Viewer):
             {
                 "Round": [f"K{r}" for r in range(len(keys))],
                 "Round key": [k.hex(" ").upper() for k in keys],
+                # without spaces, so it can be pasted into other tools too
+                "Copy": [copy_button_html(k.hex().upper(), f"Copy K{r}") for r, k in enumerate(keys)],
             }
         )
         self.table.visible = True

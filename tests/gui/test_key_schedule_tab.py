@@ -46,3 +46,16 @@ def test_fill_from_file(aes_file):
     app = ScapyterApp(aes_file)
     app.key_schedule.key.from_file.clicks += 1
     assert app.key_schedule.table.value["Round key"].iloc[0] == KEY.hex(" ").upper()
+
+
+def test_every_round_key_has_a_copy_button():
+    tab = ScapyterApp().key_schedule
+    tab.key.text.value = KEY.hex()
+    rows = tab.table.value
+    for name, shown, button in zip(rows["Round"], rows["Round key"], rows["Copy"]):
+        assert f'data-copy="{shown.replace(" ", "")}"' in button
+        assert f'title="Copy {name}"' in button
+    # a copied round key can be pasted straight back into the app
+    tab.key_round.value = 10
+    tab.key.text.value = K10.replace(" ", "")
+    assert tab.table.value["Round key"].iloc[0] == KEY.hex(" ").upper()
