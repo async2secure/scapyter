@@ -29,7 +29,8 @@ run_gui.bat data\smart-card-project\smart_card_project.sx    # Windows (or doubl
 - **Traces**: overlay traces to check noise, or stack them to spot misalignment.
   Scroll to zoom the time axis and drag to box-zoom. Long traces are shown as a
   min/max envelope that sharpens as you zoom in.
-- **TVLA**: fixed-vs-random Welch's t-test with a pass/fail summary.
+- **TVLA**: fixed-vs-random Welch's t-test with a pass/fail summary. Set a
+  **Progressive step** to also plot max |t| against the number of traces.
 - **CPA**: key recovery with a rank table and per-byte correlation plots. Enter
   a known key to see the rank of the correct byte.
 - **Chosen input**: chosen-plaintext / chosen-ciphertext register attacks

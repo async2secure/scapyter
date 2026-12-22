@@ -252,6 +252,8 @@ class TvlaConfig(AnalysisConfig):
 
     fixed_value: hex string of the fixed group's value in ``group_field``;
     None detects it as the most common value.
+    step_size: also compute the t-test after every ``step_size`` traces
+    (progressive TVLA); None computes it once, over the whole range.
     """
 
     ANALYSIS: ClassVar[str] = "tvla"
@@ -259,6 +261,7 @@ class TvlaConfig(AnalysisConfig):
     group_field: str = "plaintext"
     fixed_value: str | None = None
     threshold: float = 4.5
+    step_size: int | None = None
 
     def __post_init__(self):
         super().__post_init__()
@@ -269,6 +272,8 @@ class TvlaConfig(AnalysisConfig):
                 self.fixed_value_bytes  # validate
         if self.threshold <= 0:
             raise ValueError("threshold must be greater than 0")
+        if self.step_size is not None and self.step_size <= 0:
+            raise ValueError("step_size must be greater than 0")
 
     @property
     def fixed_value_bytes(self) -> bytes | None:

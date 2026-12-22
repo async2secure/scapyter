@@ -533,6 +533,45 @@ def tvla_figure(
     return fig, lines
 
 
+def tvla_progression_figure(
+    trace_counts: Sequence[int],
+    max_t_scores: Sequence[float],
+    threshold: float,
+    height: int = 300,
+):
+    """Maximum |t| over all samples vs number of traces."""
+    source = ColumnDataSource(
+        {
+            "traces": np.asarray(trace_counts, dtype=np.int64),
+            "max_t": np.asarray(max_t_scores, dtype=np.float64),
+        }
+    )
+    top = max(threshold, *source.data["max_t"])
+    fig = figure(
+        title="TVLA progression",
+        height=height,
+        sizing_mode="stretch_width",
+        tools=TOOLS,
+        active_scroll="xwheel_zoom",
+        y_range=Range1d(0.0, 1.05 * top),
+        x_axis_label="Number of traces",
+        y_axis_label="max |t-score|",
+    )
+    fig.toolbar.logo = None
+    fig.xaxis.formatter = BasicTickFormatter(use_scientific=False)
+    fig.line(x="traces", y="max_t", line_width=1.5, color="#1f77b4", source=source)
+    points = fig.scatter(x="traces", y="max_t", size=6, color="#1f77b4", source=source)
+    fig.add_tools(
+        HoverTool(
+            renderers=[points], tooltips=[("traces", "@traces{0,0}"), ("max |t|", "@max_t{0.00}")]
+        )
+    )
+    fig.add_layout(
+        Span(location=threshold, dimension="width", line_color="red", line_dash="dashed")
+    )
+    return fig
+
+
 def snr_figure(
     snr: dict[int, np.ndarray],
     sample_start: int,

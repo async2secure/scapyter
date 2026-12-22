@@ -28,9 +28,11 @@ def _batch_bytes(batch_size: int, sample_count: int) -> int:
     return batch_size * sample_count * BYTES_PER_BATCH_SAMPLE
 
 
-def estimate_tvla(sample_count: int, batch_size: int) -> MemoryEstimate:
-    # 4 running sums + shift + t-scores
-    return MemoryEstimate(6 * 8 * sample_count, _batch_bytes(batch_size, sample_count))
+def estimate_tvla(sample_count: int, batch_size: int, step_count: int = 1) -> MemoryEstimate:
+    # 4 running sums + shift + t-scores of every progressive step
+    return MemoryEstimate(
+        (5 + step_count) * 8 * sample_count, _batch_bytes(batch_size, sample_count)
+    )
 
 
 def estimate_resync(trace_count: int, sample_count: int, batch_size: int) -> MemoryEstimate:

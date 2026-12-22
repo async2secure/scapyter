@@ -11,6 +11,8 @@ Layout::
 
     /                    attrs: format, version, analysis, config (JSON)
     TVLA:   /t_scores    attrs on root: trace_start/end, sample_start/end
+            progressive runs also: /progression/t_scores (steps, samples),
+            /progression/trace_end (steps,)
     SNR:    /snr/NN (samples,), attrs class_count; root attrs trace/sample_range
     CPA, chosen:
             /bytes/NN/corr_matrix      (guesses, samples)
@@ -23,6 +25,7 @@ more precision than a correlation estimate has).
 
 import json
 import os
+from dataclasses import replace
 from pathlib import Path
 
 import h5py
@@ -121,6 +124,16 @@ def _write_tvla(hf: h5py.File, report: TvlaReport) -> None:
     hf.create_dataset("t_scores", data=np.asarray(result.t_scores))
     for name in _TVLA_BOUNDS:
         hf.attrs[name] = int(getattr(result, name))
+    if report.progression:
+        steps = report.progression
+        group = hf.create_group("progression")
+        group.create_dataset("trace_end", data=[step.trace_end for step in steps])
+        # written step by step, so the steps are never all copied at once
+        t_scores = group.create_dataset(
+            "t_scores", shape=(len(steps), len(result.t_scores)), dtype=np.float64
+        )
+        for i, step in enumerate(steps):
+            t_scores[i] = step.t_scores
 
 
 def _read_tvla(hf: h5py.File, config: TvlaConfig) -> TvlaReport:
@@ -128,7 +141,14 @@ def _read_tvla(hf: h5py.File, config: TvlaConfig) -> TvlaReport:
         t_scores=hf["t_scores"][()],
         **{name: int(hf.attrs[name]) for name in _TVLA_BOUNDS},
     )
-    return TvlaReport(config=config, result=result)
+    progression = ()
+    if "progression" in hf:
+        group = hf["progression"]
+        progression = tuple(
+            replace(result, t_scores=group["t_scores"][i], trace_end=int(trace_end))
+            for i, trace_end in enumerate(group["trace_end"][()])
+        )
+    return TvlaReport(config=config, result=result, progression=progression)
 
 
 # ---------------------------------------------------------------------- #

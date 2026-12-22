@@ -117,6 +117,7 @@ from scapyter.gui.plotting import (
     spectrum_figure,
     trace_figure,
     tvla_figure,
+    tvla_progression_figure,
 )
 from scapyter.gui import native_dialog
 from scapyter.gui.recent_files import add_recent, load_recent
@@ -1596,6 +1597,14 @@ class TvlaTab(AnalysisTab):
             label="Fixed value (hex)", placeholder="auto-detect", width=280
         )
         self.threshold = pn.widgets.FloatInput(label="|t| threshold", value=4.5, start=0.1, width=110)
+        self.step_size = pn.widgets.IntInput(
+            label="Progressive step (0 = off)",
+            value=0,
+            start=0,
+            width=190,
+            description="Also compute the t-test after every N traces and plot max |t| "
+            "against the number of traces",
+        )
         super().__init__(state, **params)
         state.param.watch(self._on_fields, "metadata_fields")
         self._on_fields()
@@ -1607,7 +1616,10 @@ class TvlaTab(AnalysisTab):
             self.group_field.value = "plaintext" if "plaintext" in fields else fields[0]
 
     def option_widgets(self):
-        return [self.group_field, self.fixed_value, self.threshold]
+        return [self.group_field, self.fixed_value, self.threshold, self.step_size]
+
+    def memory_widgets(self):
+        return [self.step_size]
 
     def build_config(self, **common) -> TvlaConfig:
         return TvlaConfig(
@@ -1615,9 +1627,11 @@ class TvlaTab(AnalysisTab):
             group_field=self.group_field.value,
             fixed_value=self.fixed_value.value.strip() or None,
             threshold=self.threshold.value,
+            step_size=self.step_size.value or None,
         )
 
     def apply_config(self, config: TvlaConfig) -> None:
+        self.step_size.value = config.step_size or 0
         self.group_field.value = config.group_field
         self.fixed_value.value = config.fixed_value or ""
         self.threshold.value = config.threshold
@@ -1637,13 +1651,28 @@ class TvlaTab(AnalysisTab):
             f"{verdict} · max |t| = {report.max_abs_t:.2f} · threshold ±{report.config.threshold} · "
             f"traces {result.trace_start}–{result.trace_end}"
         )
+        first = report.first_leaking_step
+        if first is not None:
+            summary.object += f" · first above the threshold at {first.trace_count:,} traces"
         fig, _ = tvla_figure(
             result.t_scores,
             result.sample_start,
             report.config.threshold,
             time_axis=self.state.time_axis(),
         )
-        self.results[:] = [summary, pn.pane.Bokeh(fig, sizing_mode="stretch_width")]
+        figures = [fig]
+        if report.progression:
+            figures.append(
+                tvla_progression_figure(
+                    [step.trace_count for step in report.progression],
+                    [step.max_abs_t for step in report.progression],
+                    report.config.threshold,
+                )
+            )
+        self.results[:] = [
+            summary,
+            *(pn.pane.Bokeh(f, sizing_mode="stretch_width") for f in figures),
+        ]
 
 
 class KeyRecoveryView:

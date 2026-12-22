@@ -107,6 +107,18 @@ def tvla_notebook(config: TvlaConfig) -> nbformat.NotebookNode:
         else f"np.frombuffer(bytes.fromhex({fixed_value.hex()!r}), dtype=np.uint8)"
     )
 
+    if config.step_size is None:
+        run_lines = [f"result = service.calculate(batch_size={config.batch_size})"]
+    else:
+        run_lines = [
+            "# one result per step; the last one covers the whole trace range",
+            "results = service.calculate_trace_progression(",
+            f"    step_size={config.step_size},",
+            f"    batch_size={config.batch_size},",
+            ")",
+            "result = results[-1]",
+        ]
+
     cells = [
         new_markdown_cell(_config_markdown("TVLA (fixed vs random)", config)),
         new_code_cell(
@@ -129,7 +141,7 @@ def tvla_notebook(config: TvlaConfig) -> nbformat.NotebookNode:
                     f"    group_field={config.group_field!r},",
                     f"    fixed_value={fixed_expr},",
                     ")",
-                    f"result = service.calculate(batch_size={config.batch_size})",
+                    *run_lines,
                 ]
             )
         ),
@@ -150,6 +162,8 @@ def tvla_notebook(config: TvlaConfig) -> nbformat.NotebookNode:
             "%matplotlib inline\nTvlaPlotter(threshold=threshold).plot(result)"
         ),
     ]
+    if config.step_size is not None:
+        cells.append(_plot_cell("TvlaPlotter(threshold=threshold).plot_progression(results)"))
     return new_notebook(cells=cells, metadata=_kernel_metadata())
 
 

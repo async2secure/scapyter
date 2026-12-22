@@ -106,11 +106,21 @@ from scapyter.infrastructure.h5.writers.h5_project_file_writer import H5ProjectF
 @dataclass(frozen=True)
 class TvlaReport:
     config: TvlaConfig
-    result: TvlaResult
+    result: TvlaResult  # over the whole trace range
+    # one result per step of a progressive run, the last one being ``result``;
+    # steps with fewer than two traces in a group are left out
+    progression: tuple[TvlaResult, ...] = ()
 
     @property
     def max_abs_t(self) -> float:
-        return float(np.max(np.abs(self.result.t_scores)))
+        return self.result.max_abs_t
+
+    @property
+    def first_leaking_step(self) -> TvlaResult | None:
+        """First progressive step whose max |t| exceeds the threshold."""
+        return next(
+            (step for step in self.progression if step.max_abs_t > self.config.threshold), None
+        )
 
     @property
     def leaking_samples(self) -> np.ndarray:
@@ -137,12 +147,22 @@ def run_tvla(
             group_field=config.group_field,
             fixed_value=None if fixed_value is None else np.frombuffer(fixed_value, np.uint8),
         )
-        result = service.calculate(
+        if config.step_size is None:
+            result = service.calculate(
+                batch_size=config.batch_size,
+                on_progress=on_progress,
+            )
+            return TvlaReport(config=config, result=result)
+
+        progression = service.calculate_trace_progression(
+            step_size=config.step_size,
             batch_size=config.batch_size,
             on_progress=on_progress,
         )
+        if not progression:
+            service.get_results()  # raises: explains that a group is too small
 
-    return TvlaReport(config=config, result=result)
+    return TvlaReport(config=config, result=progression[-1], progression=tuple(progression))
 
 
 # ---------------------------------------------------------------------- #
@@ -1233,7 +1253,11 @@ def estimate_memory(config: AnalysisConfig, trace_count: int, sample_count: int)
     if isinstance(config, FilterConfig):
         return estimate_filter(samples, config.batch_size)
     if isinstance(config, TvlaConfig):
-        return estimate_tvla(samples, config.batch_size)
+        steps = 1
+        if config.step_size is not None:
+            traces = config.resolve_ranges(trace_count, sample_count).trace_range.count
+            steps = -(-traces // config.step_size)  # rounded up: a partial last step
+        return estimate_tvla(samples, config.batch_size, steps)
     if isinstance(config, SnrConfig):
         classes = SNR_CLASSES.get(config.leakage_function, 256)
         return estimate_snr(len(config.byte_locations), classes, samples, config.batch_size)
