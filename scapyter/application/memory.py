@@ -6,7 +6,8 @@ Two things grow with the record length:
   and copied a few times, so it costs about ``BYTES_PER_BATCH_SAMPLE`` per
   sample per trace.
 * accumulators that live for the whole run: one float64 per sample for each
-  statistic, and for CPA one per sample *per key guess per byte*.
+  statistic, and for CPA one per sample *per key guess per byte*. Chosen-input
+  attacks also keep one per sample per distinct input of a trace block.
 """
 
 from dataclasses import dataclass
@@ -52,12 +53,23 @@ def estimate_elastic(sample_count: int, band: int, batch_size: int, threads: int
 
 
 def estimate_cpa(
-    byte_count: int, guess_count: int, sample_count: int, batch_size: int, functions_per_byte: int = 1
+    byte_count: int, guess_count: int, sample_count: int, batch_size: int
 ) -> MemoryEstimate:
-    correlation = functions_per_byte * byte_count * guess_count * sample_count * 8
+    correlation = byte_count * guess_count * sample_count * 8
     # accumulators + numerator/denominator/result while computing,
     # plus mean/variance of the traces
     return MemoryEstimate(3 * correlation + 3 * 8 * sample_count, _batch_bytes(batch_size, sample_count))
+
+
+def estimate_chosen(
+    byte_count: int, guess_count: int, input_count: int, sample_count: int, batch_size: int
+) -> MemoryEstimate:
+    """Assumes the inputs of a group repeat, as in a chosen-input capture.
+    Mostly random inputs need 32 more correlation matrices per byte."""
+    # a trace sum per distinct input, a correlation matrix per attacked byte,
+    # plus mean/variance/shift of the traces
+    rows = input_count + byte_count * guess_count + 3
+    return MemoryEstimate(8 * rows * sample_count, _batch_bytes(batch_size, sample_count))
 
 
 def estimate_snr(

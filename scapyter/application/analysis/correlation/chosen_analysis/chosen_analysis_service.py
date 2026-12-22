@@ -10,26 +10,18 @@ The only public entry points are attack_groups() and attack_groups_progressive()
 against a single range is just a one-group call.
 
 SHARED READS: within one AttackGroup, every byte_location is attacked from the SAME
-range_parameters, so this reads each batch of traces ONCE and updates every byte's 32
-correlation functions from that one read, rather than re-reading the same traces once per byte
-(which is what calling SumAbsCorrelationService.run() once per byte would do). This is built
-directly on the domain-layer primitives (TraceStatisticsAccumulator, CpaCorrelation,
-get_progress_batch) rather than on SumAbsCorrelationService, because that service's run() takes
-one byte_location's functions per call and so can't itself share a read across bytes.
+range_parameters, so each batch of traces is read ONCE and used for every byte's 32 leakage
+models. The traces are summed per distinct input and only correlated at the end (see
+InputSumCorrelation), which is what makes blocks that vary a single input byte fast.
 """
 
 from typing import Callable
 
-import numpy as np
 from tqdm import tqdm
 
 from scapyter.application.analysis.models.attack_group import AttackGroup
-from scapyter.domain.analysis.correlation.cpa import CpaCorrelation
-from scapyter.domain.analysis.correlation.trace_statistics_accumulator import (
-    TraceStatisticsAccumulator,
-)
-from scapyter.domain.analysis.correlation.value_objects.correlation_functions import (
-    CorrelationFunction,
+from scapyter.domain.analysis.correlation.input_sum_correlation import (
+    InputSumCorrelation,
 )
 from scapyter.domain.analysis.correlation.value_objects.progressive_cpa_result import (
     ProgressiveCpaResult,
@@ -49,7 +41,6 @@ from scapyter.domain.value_object import (
     CpaByteResult,
     DataSource,
     KeyByteGuesses,
-    TraceAndModeledLeakage,
 )
 
 
@@ -70,7 +61,7 @@ class ChosenRegisterAttack:
         # key_guesses(byte_location) -> KeyByteGuesses; default: all 256 values
         self._key_guesses = key_guesses or (lambda _: KeyByteGuesses.from_full256_range())
         # target_factory(output_byte) -> Target, called once per output byte (0..3) inside
-        # build_functions. For a target that needs extra fixed state (e.g.
+        # build_models. For a target that needs extra fixed state (e.g.
         # Round2RegisterDeltaByte's round_key_0), bind it ahead of time:
         #     ChosenRegisterAttack(
         #         trace_repo, DataSource.PLAINTEXT,
@@ -100,34 +91,28 @@ class ChosenRegisterAttack:
 
     # ------------------------------------------------------------------
 
-    def build_functions(self, byte_location: int) -> list["CorrelationFunction"]:
+    def build_models(self, byte_location: int) -> list[LeakageModel]:
         """32 CPAs: 4 output bytes of Delta' x 8 single bits."""
         guesses = self._key_guesses(byte_location)
         return [
-            CorrelationFunction(
-                correlation=CpaCorrelation(),
-                leakage_model=LeakageModel(
-                    target=self._target_factory(output_byte),
-                    leakage_function=Monobit(bit),
-                    byte_location=byte_location,
-                    key_byte_guesses=guesses,
-                ),
+            LeakageModel(
+                target=self._target_factory(output_byte),
+                leakage_function=Monobit(bit),
+                byte_location=byte_location,
+                key_byte_guesses=guesses,
             )
             for output_byte in range(4)
             for bit in range(8)
         ]
 
     @staticmethod
-    def _combine(
-        functions: list["CorrelationFunction"], statistics, byte_location: int
+    def _byte_result(
+        correlation: InputSumCorrelation, models: list[LeakageModel], byte_location: int
     ) -> CpaByteResult:
         return CpaByteResult(
             byte_index=byte_location,
-            key_candidates=functions[0].leakage_model.key_byte_guesses,
-            corr_matrix=sum(
-                np.abs(np.nan_to_num(fn.correlation.compute(statistics)))
-                for fn in functions
-            ),
+            key_candidates=models[0].key_byte_guesses,
+            corr_matrix=correlation.compute(byte_location),
         )
 
     def attack_groups(
@@ -172,17 +157,13 @@ class ChosenRegisterAttack:
 
         results = []
         for group, batch_range_list in zip(groups, batch_lists):
-            per_byte_functions = {
-                b: self.build_functions(b) for b in group.byte_locations
-            }
-            all_functions = [fn for fns in per_byte_functions.values() for fn in fns]
-
-            trace_statistics_accumulator = TraceStatisticsAccumulator()
+            models = {b: self.build_models(b) for b in group.byte_locations}
+            correlation = InputSumCorrelation(models)
             batch_iterator = batch_range_list
             if on_progress is None:
                 batch_iterator = tqdm(
                     batch_range_list,
-                    desc=f"Bytes {group.byte_locations} ({len(all_functions)} CPAs)",
+                    desc=f"Bytes {group.byte_locations} ({32 * len(models)} CPAs)",
                     unit="batch",
                 )
             for batch_range in batch_iterator:
@@ -190,22 +171,14 @@ class ChosenRegisterAttack:
                     batch_range, sample_range=group.range_parameters.sample_range
                 )
                 known_data = batch.metadata[field_name(self._data_source)]
-                trace_statistics_accumulator.update(batch.traces)
-                for fn in all_functions:
-                    fn.correlation.update(
-                        TraceAndModeledLeakage(
-                            traces=batch.traces,
-                            modeled_leakage=fn.leakage_model.calculate(known_data),
-                        )
-                    )
+                correlation.update(batch.traces, known_data)
                 done += 1
                 if on_progress is not None:
                     on_progress(done, total)
 
-            statistics = trace_statistics_accumulator.compute()
             results.extend(
-                self._combine(fns, statistics, b)
-                for b, fns in per_byte_functions.items()
+                self._byte_result(correlation, byte_models, b)
+                for b, byte_models in models.items()
             )
         return results
 
@@ -228,12 +201,8 @@ class ChosenRegisterAttack:
 
         all_snapshots = []
         for group in groups:
-            per_byte_functions = {
-                b: self.build_functions(b) for b in group.byte_locations
-            }
-            all_functions = [fn for fns in per_byte_functions.values() for fn in fns]
-
-            trace_statistics_accumulator = TraceStatisticsAccumulator()
+            models = {b: self.build_models(b) for b in group.byte_locations}
+            correlation = InputSumCorrelation(models)
             trace_range = group.range_parameters.trace_range
             _, batch_range_list = get_progress_batch(
                 batch_size=batch_size,
@@ -244,29 +213,21 @@ class ChosenRegisterAttack:
             seen = 0
             for batch_range in tqdm(
                 batch_range_list,
-                desc=f"Bytes {group.byte_locations} ({len(all_functions)} CPAs)",
+                desc=f"Bytes {group.byte_locations} ({32 * len(models)} CPAs)",
                 unit="batch",
             ):
                 batch = self._project_file_reader.get_batch(
                     batch_range, sample_range=group.range_parameters.sample_range
                 )
                 known_data = batch.metadata[field_name(self._data_source)]
-                trace_statistics_accumulator.update(batch.traces)
-                for fn in all_functions:
-                    fn.correlation.update(
-                        TraceAndModeledLeakage(
-                            traces=batch.traces,
-                            modeled_leakage=fn.leakage_model.calculate(known_data),
-                        )
-                    )
+                correlation.update(batch.traces, known_data)
                 seen += batch_range.count
                 if seen % step == 0:
-                    statistics = trace_statistics_accumulator.compute()
-                    for b, fns in per_byte_functions.items():
+                    for b, byte_models in models.items():
                         snapshots_by_byte[b].append(
                             ProgressiveCpaResult(
                                 processed_traces=seen,
-                                byte_result=self._combine(fns, statistics, b),
+                                byte_result=self._byte_result(correlation, byte_models, b),
                             )
                         )
             all_snapshots.extend(snapshots_by_byte[b] for b in group.byte_locations)

@@ -25,7 +25,8 @@ def test_estimates_scale_with_guesses_bytes_and_samples():
         1000,
         5000,
     )
-    assert chosen.accumulators == 3 * 32 * 2 * 256 * 5000 * 8 + 3 * 8 * 5000
+    # 10 inputs, a 256-guess result for each of 2 bytes, 3 trace statistics
+    assert chosen.accumulators == (10 + 2 * 256 + 3) * 8 * 5000
 
     tvla = estimate_memory(TvlaConfig(file_path="x"), 1000, 25_000_000)
     assert tvla.accumulators == 6 * 8 * 25_000_000

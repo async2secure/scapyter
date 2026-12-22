@@ -40,6 +40,7 @@ from scapyter.application.key_guesses import KeyGuessSpec
 from scapyter.application.metadata_inspection import check_known_data
 from scapyter.application.memory import (
     MemoryEstimate,
+    estimate_chosen,
     estimate_cpa,
     estimate_elastic,
     estimate_filter,
@@ -1265,9 +1266,12 @@ def estimate_memory(config: AnalysisConfig, trace_count: int, sample_count: int)
     if isinstance(config, CpaConfig):
         return estimate_cpa(len(config.byte_locations), guesses, samples, config.batch_size)
     if isinstance(config, ChosenConfig):
-        # groups run one after another; auto-detected groups may hold all 16
-        largest = max((len(g.byte_locations) for g in config.groups), default=16)
-        return estimate_cpa(largest, guesses, samples, config.batch_size, functions_per_byte=32)
+        # groups run one after another, but every byte's result is kept;
+        # auto-detected groups may hold all 16 bytes
+        byte_count = sum(len(g.byte_locations) for g in config.groups) or 16
+        # one input byte varies per block: at most 256 distinct inputs
+        inputs = min(256, max((g.trace_range.count for g in config.groups), default=256))
+        return estimate_chosen(byte_count, guesses, inputs, samples, config.batch_size)
     raise TypeError(f"No memory estimate for {type(config).__name__}")
 
 
