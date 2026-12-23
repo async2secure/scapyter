@@ -27,6 +27,7 @@ from scapyter.domain.targets.targets import (
     DecryptLastRoundHD,
     DecryptRound13HD,
     InverseShiftRowInvSboxOutput,
+    InvSboxInputOutputHammingDistance,
     InvSboxOutput,
     InvSboxPreviousTraceHD,
     SboxInputOutputHammingDistance,
@@ -48,6 +49,7 @@ TARGETS: dict[str, type[Target]] = {
     "InverseShiftRowInvSboxOutput": InverseShiftRowInvSboxOutput,
     "ShiftRowsInvSboxXor": ShiftRowsInvSboxXor,
     "SboxInputOutputHammingDistance": SboxInputOutputHammingDistance,
+    "InvSboxInputOutputHammingDistance": InvSboxInputOutputHammingDistance,
     "DecryptLastRoundHD": DecryptLastRoundHD,
 }
 
@@ -59,6 +61,7 @@ TARGET_FORMULAS: dict[str, str] = {
     "InverseShiftRowInvSboxOutput": "ISB(ISR(CT) ^ KEY)",
     "ShiftRowsInvSboxXor": "SR(CT) ^ ISB(CT ^ KEY)",
     "SboxInputOutputHammingDistance": "(PT ^ KEY) ^ SB(PT ^ KEY)",
+    "InvSboxInputOutputHammingDistance": "(CT ^ KEY) ^ ISB(CT ^ KEY)",
     "DecryptLastRoundHD": "SB(BO ^ K0) ^ ISR(BO)   [BO = block_output]",
     "DecryptRound13HD": "SB(MC(R13) ^ K1) ^ ISR(R13), R13 = SR(SB(BO ^ K0))",
 }

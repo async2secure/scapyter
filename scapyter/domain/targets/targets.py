@@ -241,6 +241,25 @@ class SboxInputOutputHammingDistance(Target):
         return state ^ sbox_out
 
 
+class InvSboxInputOutputHammingDistance(Target):
+    """Distance between the input and output of the inverse S-box:
+
+        (CT ^ KEY) ^ ISB(CT ^ KEY)
+
+    The ciphertext-side counterpart of ``SboxInputOutputHammingDistance``.
+    """
+
+    def calculate(
+        self,
+        known_data: np.ndarray,
+        byte_location: int,
+        key_guess: int,
+        meta: dict[str, np.ndarray] | None = None,
+    ) -> np.ndarray:
+        state = known_data[:, byte_location] ^ key_guess
+        return state ^ INV_SBOX[state]
+
+
 def decryption_register_delta(
     ciphertext: np.ndarray, round_key: np.ndarray, next_round_key: np.ndarray
 ) -> np.ndarray:
