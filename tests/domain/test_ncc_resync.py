@@ -58,3 +58,36 @@ def test_rejects_flat_window_and_bad_search_range():
         NCCResyncProcessor(flat, Range(10, 20), Range(0, 30))
     with pytest.raises(ValueError, match="contain"):
         NCCResyncProcessor(np.arange(100.0), Range(10, 20), Range(15, 30))
+
+
+def test_runner_up_is_clear_for_a_one_off_feature():
+    traces, _, shifts = make_jittered_traces(n=50)
+    matches = processor(traces).match_window(traces[:, 20:90])
+    np.testing.assert_array_equal(matches.shifts, shifts)
+    # a random pattern fits only once: the runner-up is far below the best
+    assert np.nanmax(matches.runner_up_scores / matches.scores) < 0.7
+    # and lies outside the best peak
+    assert np.all(np.abs(matches.runner_up_shifts - matches.shifts) > 0)
+
+
+def test_runner_up_flags_a_window_that_repeats():
+    """A window that repeats every 8 samples fits as well one period away."""
+    rng = np.random.default_rng(1)
+    period = 8
+    cycle = rng.normal(0, 1, period)
+    traces = np.tile(cycle, (20, 200 // period)) + rng.normal(0, 0.05, (20, 200))
+    p = NCCResyncProcessor(traces[0], Range(80, 120), Range(60, 140))
+    assert p.peak_halfwidth < period / 2
+    matches = p.match_window(traces[:, 60:140])
+    assert np.all(matches.runner_up_scores / matches.scores > 0.95)
+    distance = np.abs(matches.runner_up_shifts - matches.shifts)
+    assert np.all(distance % period == 0) and np.all(distance > 0)
+
+
+def test_align_window_matches_match_window():
+    traces, _, _ = make_jittered_traces(n=20)
+    p = processor(traces, subsample=True)
+    shifts, scores = p.align_window(traces[:, 20:90])
+    matches = p.match_window(traces[:, 20:90])
+    np.testing.assert_array_equal(shifts, matches.shifts)
+    np.testing.assert_array_equal(scores, matches.scores)

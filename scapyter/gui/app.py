@@ -40,6 +40,7 @@ from scapyter.application.analysis.correlation.chosen_analysis.chosen_analysis_s
     AUTO_GPU_SAMPLES,
 )
 from scapyter.application.analysis_runner import (
+    AMBIGUOUS_RATIO,
     ChosenReport,
     CpaReport,
     ElasticReport,
@@ -252,6 +253,40 @@ def format_shift(shift) -> str:
     """``+3`` for whole-sample shifts, ``+2.47`` for sub-sample ones."""
     shift = float(shift)
     return f"{int(shift):+d}" if shift.is_integer() else f"{shift:+.2f}"
+
+
+def runner_up_note(result) -> str:
+    """How clearly the best matches beat their runner-ups (a ``RunnerUpSummary``)."""
+    total = len(result.scores)
+    count = result.ambiguous_count
+    close = f"within {1 - AMBIGUOUS_RATIO:.0%} of the best"
+    if not count:
+        return f"Runner-up peak: no trace has a second match {close}; the shifts are clear."
+    distance = result.runner_up_distance
+    text = (
+        f"⚠️ **Runner-up peak: {count:,} of {total:,} traces ({count / total:.0%}) have a "
+        f"second match {close}**, typically {distance} samples away, so their shifts "
+        f"may be off by that much."
+    )
+    if count / total >= 0.2:
+        text += (
+            f" The window looks almost the same shifted by {distance} samples (a clock "
+            "period, or a repeating pattern): pick a shorter window around a feature "
+            "that happens only once"
+        )
+        if distance >= 4:
+            text += f", or keep *Max shift* below {distance // 2} if the jitter is smaller than that"
+        text += "."
+    return text
+
+
+def runner_up_figure(result):
+    return histogram_figure(
+        result.runner_up_ratio,
+        "Runner-up / best correlation per trace",
+        "Runner-up score ÷ best score (near 1 = ambiguous)",
+        marker=AMBIGUOUS_RATIO,
+    )
 
 
 def alignment_summary(reader: ResyncedReader) -> str:
@@ -2759,8 +2794,12 @@ class ResyncTab(AnalysisTab):
             fig.title.text = f"{title}: {len(preview.indices)} traces around the search range"
             figures.append(pn.pane.Bokeh(fig, sizing_mode="stretch_width"))
         rows = ", ".join(
-            f"{i}: {format_shift(s)} ({c:.2f})"
-            for i, s, c in zip(preview.indices, preview.shifts, preview.scores)
+            f"{i}: {format_shift(s)} ({c:.2f}"
+            + (f", ⚠️ also {format_shift(rs)} at {rc:.2f})" if ambiguous else ")")
+            for i, s, c, rs, rc, ambiguous in zip(
+                preview.indices, preview.shifts, preview.scores,
+                preview.runner_up_shifts, preview.runner_up_scores, preview.ambiguous,
+            )
         )
         limit = int(np.sum(np.abs(preview.shifts) >= config.max_shift)) if config.max_shift else 0
         warning = (
@@ -2769,8 +2808,14 @@ class ResyncTab(AnalysisTab):
             if limit
             else ""
         )
+        ambiguous = (
+            f"  \n⚠️ {preview.ambiguous_count} trace(s) match almost as well elsewhere "
+            "(*also*): their shifts are uncertain."
+            if preview.ambiguous_count
+            else ""
+        )
         self.preview_note.object = (
-            f"Shift (correlation) per trace: {rows}{warning}"
+            f"Shift (correlation) per trace: {rows}{warning}{ambiguous}"
         )
         self.preview_plots[:] = figures
 
@@ -2837,6 +2882,7 @@ class ResyncTab(AnalysisTab):
                 f"⚠️ {check.at_search_limit:,} traces matched at the ±{check.config.max_shift} "
                 "limit; they may be further out than that."
             )
+        lines.append(runner_up_note(check))
         self.message.visible = False
         offset_fig = histogram_figure(
             check.residual, "Shift from the median, per trace", "Shift (samples)"
@@ -2849,6 +2895,7 @@ class ResyncTab(AnalysisTab):
             pn.Row(
                 pn.pane.Bokeh(offset_fig, sizing_mode="stretch_width"),
                 pn.pane.Bokeh(score_fig, sizing_mode="stretch_width"),
+                pn.pane.Bokeh(runner_up_figure(check), sizing_mode="stretch_width"),
                 sizing_mode="stretch_width",
             ),
         ]
@@ -2882,6 +2929,7 @@ class ResyncTab(AnalysisTab):
                 f"⚠️ {report.at_search_limit:,} traces matched at the ±{report.config.max_shift} "
                 "limit and may be misaligned; widen *Max shift* if this is more than a few."
             )
+        lines.append(runner_up_note(report))
         shift_fig = histogram_figure(
             shifts, "Shift per trace", "Shift (samples)", integer=not report.config.subsample
         )
@@ -2894,6 +2942,7 @@ class ResyncTab(AnalysisTab):
             pn.Row(
                 pn.pane.Bokeh(shift_fig, sizing_mode="stretch_width"),
                 pn.pane.Bokeh(score_fig, sizing_mode="stretch_width"),
+                pn.pane.Bokeh(runner_up_figure(report), sizing_mode="stretch_width"),
                 sizing_mode="stretch_width",
             ),
         ]

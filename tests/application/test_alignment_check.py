@@ -134,3 +134,28 @@ def test_gui_check_on_raw_then_aligned_file(jitter_copy, tmp_path):
     assert tab.last_check.verdict == "in sync", tab.message.object
     assert "In sync" in tab.check_result[0].object
     assert tab.check_result[0].alert_type == "success"
+
+
+def test_runner_up_summary_on_a_repeating_window(tmp_path):
+    from scapyter.application.analysis_runner import preview_resync
+
+    rng = np.random.default_rng(2)
+    period = 10
+    cycle = rng.normal(0, 1, period)
+    traces = np.tile(cycle, (60, 30)) + rng.normal(0, 0.05, (60, 300))
+    path = write(tmp_path / "periodic.h5", traces, {"plaintext": np.zeros((60, 16), np.uint8)})
+    config = ResyncConfig(file_path=path, reference_window=(100, 160), max_shift=25)
+
+    check = check_alignment(config, max_traces=60)
+    assert check.ambiguous_count == 60
+    assert check.runner_up_distance % period == 0
+
+    report = run_resync(replace(config, output_path=str(tmp_path / "p.resync.h5")))
+    assert report.ambiguous_count == 60 and report.runner_up_distance % period == 0
+    assert preview_resync(config, 0, 5).ambiguous.all()
+
+
+def test_runner_up_summary_on_jittered_traces(jitter_copy):
+    path, _ = jitter_copy
+    check = check_alignment(config_for(path), max_traces=200)
+    assert check.ambiguous_count == 0 and check.runner_up_distance is None
