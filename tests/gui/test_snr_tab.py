@@ -42,7 +42,8 @@ def test_snr_tab_runs_saves_and_loads(aes_copy, tmp_path):
     highlight.value = 9
     assert len(plot) == 1
 
-    assert tab.results_path.value == str(tmp_path / "aes_snr_results.h5")
+    size = f"traces0-{app.state.trace_count}_samples0-{app.state.sample_count}"
+    assert tab.results_path.value == str(tmp_path / f"aes_snr_SB-plaintext_HW_{size}.h5")
     tab._on_save_results()
     assert tab.message.alert_type == "success", tab.message.object
 

@@ -92,6 +92,8 @@ def test_target_dropdown_shows_each_operation(custom_file):  # noqa: F811
     assert set(TARGET_FORMULAS) == set(TARGETS) | set(KEYED_TARGETS)
     app = ScapyterApp(custom_file)
     labels = {value: label for label, value in app.cpa.target.options.items()}
-    assert labels["ShiftRowsInvSboxXor"] == "ShiftRowsInvSboxXor: SR(CT) ^ ISB(CT ^ KEY)"
+    assert labels["ShiftRowsInvSboxXor"] == (
+        "ShiftRowsInvSboxXor: SR(plaintext) ^ ISB(plaintext ^ KEY)"
+    )
     app.cpa.target.value = "ShiftRowsInvSboxXor"
     assert app.cpa.target.value == "ShiftRowsInvSboxXor"  # configs keep the name

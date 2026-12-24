@@ -12,6 +12,7 @@ Configs round-trip through JSON::
 """
 
 import json
+import re
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import ClassVar
@@ -71,6 +72,28 @@ TARGET_FORMULAS: dict[str, str] = {
     "DecryptLastRoundHD": "SB(BO ^ K0) ^ ISR(BO)   [BO = block_output]",
     "DecryptRound13HD": "SB(MC(R13) ^ K1) ^ ISR(R13), R13 = SR(SB(BO ^ K0))",
 }
+_BUILT_IN_TARGETS = frozenset(TARGET_FORMULAS)
+
+# the same operation under two names, for plaintext and for ciphertext. Once the
+# formula names the known data there is no difference left, so the GUI lists one;
+# configs may use either name.
+SAME_TARGETS: dict[str, str] = {"InvSboxInput": "SboxInput"}
+
+
+def merged_target(name: str) -> str:
+    """The name under which the GUI lists target ``name``."""
+    return SAME_TARGETS.get(name, name)
+
+
+def target_formula(name: str, data_field: str | None = None) -> str | None:
+    """The operation of a target, with PT / CT replaced by the known data field.
+
+    Formulas of custom targets are shown as their author wrote them.
+    """
+    formula = TARGET_FORMULAS.get(name)
+    if formula is None or data_field is None or name not in _BUILT_IN_TARGETS:
+        return formula
+    return re.sub(r"\b(PT|CT)(?=_prev\b|\b)", lambda _: data_field, formula)
 
 
 @dataclass(frozen=True)
@@ -93,17 +116,19 @@ KEYED_TARGETS: dict[str, KeyedTarget] = {
 }
 
 
-def target_options(include_keyed: bool = False) -> dict[str, str]:
+def target_options(include_keyed: bool = False, data_field: str | None = None) -> dict[str, str]:
     """Dropdown labels (name and operation) mapped to target names.
 
     include_keyed adds the targets that need a round key, for analyses whose
     config can carry one (CPA).
+    data_field writes the operations with that known data field instead of
+    PT / CT, and lists targets that are then the same only once.
     """
     names = [*TARGETS, *(KEYED_TARGETS if include_keyed else ())]
-    return {
-        f"{name}: {TARGET_FORMULAS[name]}" if name in TARGET_FORMULAS else name: name
-        for name in names
-    }
+    if data_field is not None:
+        names = [name for name in names if merged_target(name) == name]
+    formulas = {name: target_formula(name, data_field) for name in names}
+    return {f"{name}: {formula}" if formula else name: name for name, formula in formulas.items()}
 
 
 def build_target(name: str, round_key: bytes | None = None) -> Target:

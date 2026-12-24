@@ -71,11 +71,13 @@ from scapyter.application.analysis_runner import (
 from scapyter.application.chosen_modes import CHOSEN_MODES
 from scapyter.application import custom_targets
 from scapyter.application.key_guesses import KeyGuessSpec
+from scapyter.application.results_name import free_path, results_name
 from scapyter.application.config import (
     DATA_SOURCES,
     KEYED_TARGETS,
     LEAKAGE_FUNCTIONS,
     TARGETS,
+    merged_target,
     target_options,
     AnalysisConfig,
     ChosenConfig,
@@ -722,10 +724,18 @@ class KeyInput:
 
 class KnownDataInput:
     """Picks the metadata field holding the known data (plaintext, ciphertext,
-    or any other field of bytes that fits the target and key bytes)."""
+    or any other field of bytes that fits the target and key bytes), and
+    writes the operations in the target dropdown with that field."""
 
-    def __init__(self, state: ProjectState, target: pn.widgets.Select, byte_locations):
+    def __init__(
+        self,
+        state: ProjectState,
+        target: pn.widgets.Select,
+        byte_locations,
+        include_keyed: bool = False,
+    ):
         self.state = state
+        self.include_keyed = include_keyed
         self.target = target
         self.byte_locations = byte_locations
         self.select = pn.widgets.Select(
@@ -743,7 +753,12 @@ class KnownDataInput:
         state.param.watch(self.refresh, "metadata_layouts")
         target.param.watch(self.refresh, "value")
         byte_locations.param.watch(self.refresh, "value")
+        self.select.param.watch(self.relabel_targets, "value")
         self.refresh()
+        self.relabel_targets()
+
+    def relabel_targets(self, event=None) -> None:
+        refresh_target_options(self.target, self.include_keyed, self.select.value)
 
     def usable_fields(self) -> tuple[list[str], dict[str, str]]:
         """Fields that fit the target and bytes, and why the others don't."""
@@ -1221,8 +1236,10 @@ class AnalysisTab(pn.viewable.Viewer):
         )
         self.browse_results.on_click(self._on_browse_results)
         self.save_results_as.on_click(self._on_save_results_as)
+        # the path follows the file and the analysis until the user names one
         self._results_path_auto = True
         self._setting_results_path = False
+        self._report_path = ""  # where the shown report belongs
         self.results_path.param.watch(self._on_results_path_edited, "value")
         self.save_results.on_click(self._on_save_results)
         self.load_results.on_click(self._on_load_results)
@@ -1342,10 +1359,21 @@ class AnalysisTab(pn.viewable.Viewer):
 
     # -- results --------------------------------------------------------- #
     def default_results_path(self) -> str:
+        """Named after the analysis that was run; before that, after the file."""
+        if self._report_path:
+            return self._report_path
         if not self.state.loaded:
             return ""
         trace_file = Path(self.state.file_path)
         return str(trace_file.with_name(f"{trace_file.stem}_{self.analysis_name}_results.h5"))
+
+    def _name_results(self, config: AnalysisConfig, name: str) -> None:
+        """Suggest ``name``, next to the trace file, for a finished run. An
+        existing file is not suggested, so earlier results are kept."""
+        path = Path(config.file_path).expanduser().with_name(name)
+        self._report_path = str(free_path(path))
+        if self._results_path_auto:
+            self._set_results_path(self._report_path)
 
     def _set_results_path(self, path: str) -> None:
         self._setting_results_path = True
@@ -1433,7 +1461,8 @@ class AnalysisTab(pn.viewable.Viewer):
         if path:
             if not Path(path).suffix:
                 path += ".h5"
-            self._results_path_auto = False
+            if path != self._report_path:  # else the suggestion was accepted
+                self._results_path_auto = False
             self._set_results_path(path)
             self._on_save_results()
 
@@ -1480,7 +1509,9 @@ class AnalysisTab(pn.viewable.Viewer):
         self.show_report(report)
         self.save_results.disabled = False
         self.save_results_as.disabled = False
-        self._results_path_auto = False
+        # the next run gets a name of its own, so it can't replace this file
+        self._report_path = path
+        self._results_path_auto = True
         self._set_results_path(path)
         self._show_message(f"Loaded results from `{path}`.{note}", "warning" if note else "success")
 
@@ -1516,10 +1547,16 @@ class AnalysisTab(pn.viewable.Viewer):
             self._show_message(str(exc), "danger")
             return
         self.results.clear()
+        name = results_name(config, self.state.trace_count, self.state.sample_count)
+
+        def done(report) -> None:
+            self._name_results(config, name)
+            self._on_report(report)
+
         await self.run_job(
             f"Running {self.analysis_name.upper()}…",
             lambda on_progress: self.run_analysis(config, on_progress),
-            self._on_report,
+            done,
         )
 
     def _on_report(self, report) -> None:
@@ -1909,7 +1946,9 @@ class CpaTab(KnownKeyRedraw, AnalysisTab):
             value=list(range(16)),
             width=330,
         )
-        self.data_source = KnownDataInput(state, self.target, self.byte_locations)
+        self.data_source = KnownDataInput(
+            state, self.target, self.byte_locations, include_keyed=True
+        )
         self.known_key = KeyInput(state, "Known key (hex)")
         self.key_guesses = key_guess_input()
         # round key for targets that build on an earlier attack (KEYED_TARGETS)
@@ -1983,7 +2022,7 @@ class CpaTab(KnownKeyRedraw, AnalysisTab):
         )
 
     def apply_config(self, config: CpaConfig) -> None:
-        self.target.value = config.target
+        self.target.value = merged_target(config.target)
         self.leakage_function.value = config.leakage_function
         self.byte_locations.value = list(config.byte_locations)
         self.data_source.value = config.data_source
@@ -2053,7 +2092,7 @@ class SnrTab(AnalysisTab):
         )
 
     def apply_config(self, config: SnrConfig) -> None:
-        self.target.value = config.target
+        self.target.value = merged_target(config.target)
         self.leakage_function.value = config.leakage_function
         self.byte_locations.value = list(config.byte_locations)
         self.data_source.value = config.data_source
@@ -3763,11 +3802,13 @@ def _round_label(key_length: int, key_round: int) -> str:
     return f"K{key_round}" + (" (master)" if key_round == 0 else "")
 
 
-def refresh_target_options(select, include_keyed: bool = False) -> None:
-    """Re-list the targets in ``select`` (after custom targets changed),
-    keeping the chosen one if it still exists."""
-    options = target_options(include_keyed=include_keyed)
-    current = select.value
+def refresh_target_options(
+    select, include_keyed: bool = False, data_field: str | None = None
+) -> None:
+    """Re-list the targets in ``select`` (after custom targets or the known
+    data changed), keeping the chosen one if it still exists."""
+    options = target_options(include_keyed=include_keyed, data_field=data_field)
+    current = merged_target(select.value)
     select.options = options
     select.value = current if current in options.values() else "SboxOutput"
 
@@ -4064,8 +4105,8 @@ class ScapyterApp(pn.viewable.Viewer):
             self.project.load(str(file_path))
 
     def _on_targets_changed(self) -> None:
-        refresh_target_options(self.cpa.target, include_keyed=True)
-        refresh_target_options(self.snr.target)
+        self.cpa.data_source.relabel_targets()
+        self.snr.data_source.relabel_targets()
 
     def __panel__(self):
         return pn.Column(
