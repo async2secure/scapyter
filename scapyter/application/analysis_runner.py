@@ -76,6 +76,7 @@ from scapyter.domain.signal_processing.resync.elastic import (
     refine_elastic_reference,
 )
 from scapyter.domain.signal_processing.resync.normalized_cross_correlation import (
+    Matches,
     NCCResyncProcessor,
     refine_reference,
 )
@@ -486,9 +487,9 @@ class RunnerUpSummary:
     @property
     def runner_up_ratio(self) -> np.ndarray:
         """Runner-up score / best score per trace (nan: no runner-up)."""
-        with np.errstate(divide="ignore", invalid="ignore"):
-            ratio = self.runner_up_scores / self.scores
-        return np.where(self.scores > 0, ratio, np.nan)
+        return Matches(
+            self.shifts, self.scores, self.runner_up_shifts, self.runner_up_scores
+        ).runner_up_ratio
 
     @property
     def ambiguous(self) -> np.ndarray:
@@ -536,6 +537,19 @@ class ResyncReport(RunnerUpSummary):
         return len(self.kept) - self.kept_count
 
     @property
+    def dropped_poor(self) -> int:
+        """Traces dropped for a best-match correlation below ``min_score``."""
+        if self.config.min_score is None:
+            return 0
+        return int(np.sum(self.scores < self.config.min_score))
+
+    @property
+    def dropped_uncertain(self) -> int:
+        """Traces with a good enough score dropped for a runner-up match
+        reaching ``max_runner_up`` times the best."""
+        return self.dropped_count - self.dropped_poor
+
+    @property
     def at_search_limit(self) -> int:
         """Traces whose match is at the edge of the search range; these may
         have moved further than ``max_shift`` (widen it if there are many)."""
@@ -576,6 +590,7 @@ def resync_reference(config: ResyncConfig, reader) -> np.ndarray:
         iterations=config.refine_iterations,
         subsample=config.subsample,
         min_score=config.min_score,
+        max_runner_up=config.max_runner_up,
     )
 
 
@@ -608,18 +623,19 @@ def compute_alignment(
             progress_steps=trace_range.count,
             trace_range=trace_range,
         )
-        matches = []
+        parts = []
         for batch_range in track(batches, desc="Resync", on_progress=on_progress):
             window = reader.get_batch(batch_range, sample_range=search).traces
-            matches.append(processor.match_window(window))
+            parts.append(processor.match_window(window))
         trace_count, sample_count = reader.trace_count, reader.sample_count
 
-    shifts, scores = _joined(matches, "shifts"), _joined(matches, "scores")
-    kept = np.ones(len(shifts), bool) if config.min_score is None else scores >= config.min_score
+    matches = Matches.concat(parts)
+    shifts, scores = matches.shifts, matches.scores
+    kept = matches.keep(config.min_score, config.max_runner_up)
     if not kept.any():
         raise ValueError(
-            f"No trace matched the reference with correlation >= {config.min_score}; "
-            "lower the minimum or pick another window."
+            "No trace passed the match filters (*Drop poor matches* / *Drop uncertain "
+            "matches*); loosen them or pick another window."
         )
     alignment = ResyncAlignment(
         source_trace=np.flatnonzero(kept) + trace_range.start,
@@ -638,8 +654,8 @@ def compute_alignment(
         scores=scores,
         kept=kept,
         output_path=config.resolved_output_path,
-        runner_up_shifts=_joined(matches, "runner_up_shifts"),
-        runner_up_scores=_joined(matches, "runner_up_scores"),
+        runner_up_shifts=matches.runner_up_shifts,
+        runner_up_scores=matches.runner_up_scores,
     )
     return alignment, report
 
@@ -687,11 +703,6 @@ def export_aligned(
     finally:
         partial.unlink(missing_ok=True)
     return output
-
-
-def _joined(matches: list, name: str) -> np.ndarray:
-    """One field of a list of per-batch ``Matches``, concatenated."""
-    return np.concatenate([getattr(m, name) for m in matches])
 
 
 def run_resync(
@@ -903,24 +914,25 @@ def check_alignment(
             progress_steps=trace_range.count,
             trace_range=trace_range,
         )
-        matches = []
+        parts = []
         total = np.zeros(search.count)
         total_sq = np.zeros(search.count)
         for batch_range in track(batches, desc="Check", on_progress=on_progress):
             window = np.asarray(
                 reader.get_batch(batch_range, sample_range=search).traces, dtype=np.float64
             )
-            matches.append(processor.match_window(window))
+            parts.append(processor.match_window(window))
             total += window.sum(axis=0)
             total_sq += (window * window).sum(axis=0)
+    matches = Matches.concat(parts)
     return AlignmentCheck(
         config=config,
         trace_range=trace_range,
-        shifts=_joined(matches, "shifts").astype(np.float64),
-        scores=_joined(matches, "scores"),
+        shifts=matches.shifts.astype(np.float64),
+        scores=matches.scores,
         jitter=estimate_jitter(total, total_sq, trace_range.count),
-        runner_up_shifts=_joined(matches, "runner_up_shifts"),
-        runner_up_scores=_joined(matches, "runner_up_scores"),
+        runner_up_shifts=matches.runner_up_shifts,
+        runner_up_scores=matches.runner_up_scores,
     )
 
 

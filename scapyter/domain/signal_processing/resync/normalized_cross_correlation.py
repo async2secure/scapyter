@@ -22,6 +22,37 @@ class Matches:
     runner_up_shifts: np.ndarray  # int64; meaningless where the score is nan
     runner_up_scores: np.ndarray  # nan where the search has no room outside the peak
 
+    @classmethod
+    def concat(cls, parts: "list[Matches]") -> "Matches":
+        """The matches of several batches, in order."""
+        return cls(
+            *(np.concatenate([getattr(p, name) for p in parts]) for name in (
+                "shifts", "scores", "runner_up_shifts", "runner_up_scores",
+            ))
+        )
+
+    @property
+    def runner_up_ratio(self) -> np.ndarray:
+        """Runner-up score / best score per trace (nan: no runner-up, or a
+        best score at or below 0, where the ratio means nothing)."""
+        with np.errstate(divide="ignore", invalid="ignore"):
+            ratio = self.runner_up_scores / self.scores
+        return np.where(self.scores > 0, ratio, np.nan)
+
+    def keep(
+        self, min_score: float | None = None, max_runner_up: float | None = None
+    ) -> np.ndarray:
+        """Traces to keep: best score at least ``min_score``, and runner-up
+        below ``max_runner_up`` times the best (an uncertain match is
+        dropped). None skips a test; a trace with no runner-up is kept."""
+        keep = np.ones(len(self.scores), bool)
+        if min_score is not None:
+            keep &= self.scores >= min_score
+        if max_runner_up is not None:
+            with np.errstate(invalid="ignore"):
+                keep &= ~(self.runner_up_ratio >= max_runner_up)
+        return keep
+
 
 class NCCResyncProcessor(TraceProcessor):
     """Align traces to a reference window by normalized cross-correlation.
@@ -228,6 +259,7 @@ def refine_reference(
     iterations: int = 1,
     subsample: bool = False,
     min_score: float | None = None,
+    max_runner_up: float | None = None,
 ) -> np.ndarray:
     """A less noisy reference window: align ``search_traces`` (traces cut to
     ``search_range``) to ``reference`` (the window's samples), average their
@@ -235,8 +267,9 @@ def refine_reference(
 
     A single trace's window carries that trace's noise, which limits how
     well others can match it; the mean of many aligned windows keeps only
-    the shared feature. Traces matching below ``min_score`` are left out of
-    the mean (all are used if none pass).
+    the shared feature. Traces matching below ``min_score``, or whose
+    runner-up reaches ``max_runner_up`` times the best (likely on the wrong
+    period), are left out of the mean (all are used if none pass).
     """
     search_traces = np.atleast_2d(np.asarray(search_traces, dtype=np.float64))
     reference = np.asarray(reference, dtype=np.float64)
@@ -247,8 +280,9 @@ def refine_reference(
             reference, reference_range, search_range,
             reference_is_window=True, subsample=subsample,
         )
-        shifts, scores = processor.align_window(search_traces)
-        keep = np.ones(len(scores), bool) if min_score is None else scores >= min_score
+        matches = processor.match_window(search_traces)
+        shifts = matches.shifts
+        keep = matches.keep(min_score, max_runner_up)
         if not keep.any():
             keep[:] = True
         windows = np.empty((int(keep.sum()), width))

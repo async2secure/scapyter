@@ -549,6 +549,10 @@ class ResyncConfig(AnalysisConfig):
 
     min_score: drop traces whose best match has a correlation below this
         (-1..1); None keeps every trace.
+    max_runner_up: drop traces whose runner-up match (the best position
+        outside the best peak) scores at least this share of the best
+        (0..1], e.g. 0.95: their shift is uncertain, often by a whole clock
+        period. None keeps them.
     output_mode: "alignment" writes a small file of per-trace shifts that is
         opened like a trace file (the traces are shifted as they are read);
         "copy" writes the aligned traces to a new trace file.
@@ -571,6 +575,7 @@ class ResyncConfig(AnalysisConfig):
     reference_window: Range | None = None
     max_shift: int = 50
     min_score: float | None = None
+    max_runner_up: float | None = None
     pad_mode: str = "edge"
     output_mode: str = "alignment"
     output_path: str = ""
@@ -599,6 +604,8 @@ class ResyncConfig(AnalysisConfig):
             raise ValueError("max_shift must not be negative")
         if self.min_score is not None and not -1.0 <= self.min_score <= 1.0:
             raise ValueError("min_score must be between -1 and 1")
+        if self.max_runner_up is not None and not 0.0 < self.max_runner_up <= 1.0:
+            raise ValueError("max_runner_up must be above 0 and at most 1")
         if self.pad_mode not in RESYNC_PAD_MODES:
             raise ValueError(f"pad_mode must be one of {RESYNC_PAD_MODES}, got {self.pad_mode!r}")
         if self.output_mode not in RESYNC_OUTPUT_MODES:

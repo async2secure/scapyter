@@ -199,17 +199,22 @@ def test_resync_config_round_trip_through_the_form(jitter_copy, tmp_path):
     tab.max_shift.value = 25
     tab.drop_poor.value = True
     tab.min_score.value = 0.7
+    assert tab.max_runner_up.disabled
+    tab.drop_uncertain.value = True
+    tab.max_runner_up.value = 0.9
     tab.output_mode.value = "copy"
     tab.open_output.value = False
     tab.output_path.value = str(tmp_path / "custom.h5")
     config = tab.config_from_widgets()
     assert config.reference_window.as_tuple == JITTER_WINDOW
     assert config.min_score == 0.7 and config.output_mode == "copy"
+    assert config.max_runner_up == 0.9
 
     other = ScapyterApp(path)
     other.resync.set_config(config)
     assert other.resync.config_from_widgets() == config
     assert not other.resync.min_score.disabled
+    assert not other.resync.max_runner_up.disabled
     # the notebook export works for resync too
     assert other.resync._notebook_file().getvalue()
 

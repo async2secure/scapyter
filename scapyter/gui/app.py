@@ -280,12 +280,13 @@ def runner_up_note(result) -> str:
     return text
 
 
-def runner_up_figure(result):
+def runner_up_figure(result, marker: float | None = None):
+    """``marker``: the drop threshold, if one was used (else the ambiguity line)."""
     return histogram_figure(
         result.runner_up_ratio,
         "Runner-up / best correlation per trace",
         "Runner-up score ÷ best score (near 1 = ambiguous)",
-        marker=AMBIGUOUS_RATIO,
+        marker=AMBIGUOUS_RATIO if marker is None else marker,
     )
 
 
@@ -2496,6 +2497,20 @@ class ResyncTab(AnalysisTab):
             label="Min correlation", value=0.5, start=-1.0, end=1.0, step=0.05, width=130,
             disabled=True,
         )
+        self.drop_uncertain = pn.widgets.Checkbox(
+            label="Drop uncertain matches", value=False, align="end"
+        )
+        self.max_runner_up = pn.widgets.FloatInput(
+            label="Max runner-up ÷ best", value=AMBIGUOUS_RATIO, start=0.05, end=1.0,
+            step=0.01, width=150, disabled=True,
+            description=(
+                "With *Drop uncertain matches*: leave out traces whose runner-up match "
+                "(the best position outside the best peak) scores at least this share "
+                "of the best. Their shift may be off by a whole clock period. Fewer "
+                "traces, but each on the right cycle."
+            ),
+        )
+        self.drop_uncertain.param.watch(self._on_drop_uncertain, "value")
         self.pad_mode = pn.widgets.Select(
             label="Fill shifted-in samples", options=list(RESYNC_PAD_MODES), value="edge", width=170
         )
@@ -2584,6 +2599,9 @@ class ResyncTab(AnalysisTab):
     # -- widgets --------------------------------------------------------- #
     def _on_drop_poor(self, event=None) -> None:
         self.min_score.disabled = not self.drop_poor.value
+
+    def _on_drop_uncertain(self, event=None) -> None:
+        self.max_runner_up.disabled = not self.drop_uncertain.value
 
     def _on_refine(self, event=None) -> None:
         rounds = self.refine_iterations.value or 0
@@ -2689,6 +2707,8 @@ class ResyncTab(AnalysisTab):
             self.pad_mode,
             self.drop_poor,
             self.min_score,
+            self.drop_uncertain,
+            self.max_runner_up,
             self.subsample,
             self.refine_iterations,
             self.refine_traces,
@@ -2739,6 +2759,7 @@ class ResyncTab(AnalysisTab):
             reference_window=window,
             max_shift=self.max_shift.value,
             min_score=self.min_score.value if self.drop_poor.value else None,
+            max_runner_up=self.max_runner_up.value if self.drop_uncertain.value else None,
             pad_mode=self.pad_mode.value,
             output_mode=self.output_mode.value,
             output_path=self.output_path.value.strip(),
@@ -2760,6 +2781,9 @@ class ResyncTab(AnalysisTab):
         self.drop_poor.value = config.min_score is not None
         if config.min_score is not None:
             self.min_score.value = config.min_score
+        self.drop_uncertain.value = config.max_runner_up is not None
+        if config.max_runner_up is not None:
+            self.max_runner_up.value = config.max_runner_up
         self.pad_mode.value = config.pad_mode
         self.subsample.value = config.subsample
         self.refine_iterations.value = config.refine_iterations
@@ -2919,10 +2943,15 @@ class ResyncTab(AnalysisTab):
             f"(median {format_shift(np.median(shifts))}) · correlation {scores.min():.2f} … "
             f"{scores.max():.2f} (median {np.median(scores):.2f})",
         ]
-        if report.dropped_count:
+        if report.dropped_poor:
             lines.append(
-                f"Dropped {report.dropped_count:,} traces with correlation below "
+                f"Dropped {report.dropped_poor:,} traces with correlation below "
                 f"{report.config.min_score:g}."
+            )
+        if report.dropped_uncertain:
+            lines.append(
+                f"Dropped {report.dropped_uncertain:,} uncertain traces (runner-up ≥ "
+                f"{report.config.max_runner_up:g} × best)."
             )
         if report.at_search_limit:
             lines.append(
@@ -2942,7 +2971,10 @@ class ResyncTab(AnalysisTab):
             pn.Row(
                 pn.pane.Bokeh(shift_fig, sizing_mode="stretch_width"),
                 pn.pane.Bokeh(score_fig, sizing_mode="stretch_width"),
-                pn.pane.Bokeh(runner_up_figure(report), sizing_mode="stretch_width"),
+                pn.pane.Bokeh(
+                    runner_up_figure(report, report.config.max_runner_up),
+                    sizing_mode="stretch_width",
+                ),
                 sizing_mode="stretch_width",
             ),
         ]

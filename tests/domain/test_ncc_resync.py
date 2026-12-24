@@ -91,3 +91,24 @@ def test_align_window_matches_match_window():
     matches = p.match_window(traces[:, 20:90])
     np.testing.assert_array_equal(shifts, matches.shifts)
     np.testing.assert_array_equal(scores, matches.scores)
+
+
+def test_matches_keep_by_score_and_runner_up():
+    from scapyter.domain.signal_processing.resync.normalized_cross_correlation import Matches
+
+    m = Matches(
+        shifts=np.array([0, 1, 2, 3, 4]),
+        scores=np.array([0.9, 0.9, 0.4, 0.9, -0.2]),
+        runner_up_shifts=np.array([25, 26, 27, 28, 29]),
+        runner_up_scores=np.array([0.5, 0.88, 0.1, np.nan, -0.3]),
+    )
+    np.testing.assert_array_equal(m.keep(), [True] * 5)
+    np.testing.assert_array_equal(m.keep(min_score=0.5), [True, True, False, True, False])
+    # 0.88/0.9 = 0.98 is uncertain; no runner-up (nan) or a negative best is kept
+    np.testing.assert_array_equal(m.keep(max_runner_up=0.95), [True, False, True, True, True])
+    np.testing.assert_array_equal(
+        m.keep(0.5, 0.95), [True, False, False, True, False]
+    )
+    both = Matches.concat([m, m])
+    np.testing.assert_array_equal(both.shifts, np.tile(m.shifts, 2))
+    np.testing.assert_array_equal(both.keep(max_runner_up=0.95), np.tile(m.keep(max_runner_up=0.95), 2))
