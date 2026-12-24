@@ -27,9 +27,11 @@ from scapyter.domain.targets.targets import (
     DecryptLastRoundHD,
     DecryptRound13HD,
     InverseShiftRowInvSboxOutput,
+    InvSboxInput,
     InvSboxInputOutputHammingDistance,
     InvSboxOutput,
     InvSboxPreviousTraceHD,
+    SboxInput,
     SboxInputOutputHammingDistance,
     SboxOutput,
     ShiftRowsInvSboxXor,
@@ -44,7 +46,9 @@ from scapyter.domain.value_object import DataSource, KeyByteGuesses, Range, Rang
 # can be chosen by name from a GUI or a JSON file.
 TARGETS: dict[str, type[Target]] = {
     "SboxOutput": SboxOutput,
+    "SboxInput": SboxInput,
     "InvSboxOutput": InvSboxOutput,
+    "InvSboxInput": InvSboxInput,
     "InvSboxPreviousTraceHD": InvSboxPreviousTraceHD,
     "InverseShiftRowInvSboxOutput": InverseShiftRowInvSboxOutput,
     "ShiftRowsInvSboxXor": ShiftRowsInvSboxXor,
@@ -56,7 +60,9 @@ TARGETS: dict[str, type[Target]] = {
 # the operation each target computes for one byte, for display
 TARGET_FORMULAS: dict[str, str] = {
     "SboxOutput": "SB(PT ^ KEY)",
+    "SboxInput": "PT ^ KEY",
     "InvSboxOutput": "ISB(CT ^ KEY)",
+    "InvSboxInput": "CT ^ KEY",
     "InvSboxPreviousTraceHD": "ISB(CT ^ KEY) ^ ISB(CT_prev ^ KEY)   [CT_prev = previous trace]",
     "InverseShiftRowInvSboxOutput": "ISB(ISR(CT) ^ KEY)",
     "ShiftRowsInvSboxXor": "SR(CT) ^ ISB(CT ^ KEY)",

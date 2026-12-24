@@ -52,6 +52,41 @@ class Target(ABC):
         raise NotImplementedError
 
 
+class SboxInput(Target):
+    """The S-box input, PT ^ KEY.
+
+    There is no S-box in it, so with the Hamming weight a guess and its
+    complement (guess ^ 0xFF) give the same correlation with opposite signs:
+    a ranking by absolute correlation cannot tell the two apart.
+    """
+
+    def calculate(
+        self,
+        known_data: np.ndarray,
+        byte_location: int,
+        key_guess: int,
+        meta: dict[str, np.ndarray] | None = None,
+    ) -> np.ndarray:
+        return known_data[:, byte_location] ^ key_guess
+
+
+class InvSboxInput(Target):
+    """The inverse S-box input, CT ^ KEY.
+
+    Like ``SboxInput``, it cannot tell a guess from its complement when ranked
+    by absolute correlation.
+    """
+
+    def calculate(
+        self,
+        known_data: np.ndarray,
+        byte_location: int,
+        key_guess: int,
+        meta: dict[str, np.ndarray] | None = None,
+    ) -> np.ndarray:
+        return known_data[:, byte_location] ^ key_guess
+
+
 class InvSboxOutput(Target):
 
     def calculate(
