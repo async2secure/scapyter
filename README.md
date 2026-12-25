@@ -45,6 +45,11 @@ run_gui.bat data\smart-card-project\smart_card_project.sx    # Windows (or doubl
   Traces of 100,000 samples or more are correlated on the GPU if there is an
   NVIDIA GPU and PyTorch (`pip install "scapyter[gpu]"`); **Compute on** overrides
   this.
+- **Notifications**: get a message on your phone through [ntfy](https://ntfy.sh)
+  when a run of at least 30 minutes (adjustable) finishes or fails. Off until you
+  save a topic; **Remove** deletes the settings. Messages hold only the kind of
+  analysis and its duration. On a public server anyone who knows the topic can
+  read them, so use your own server for confidential work, or leave it off.
 
 Open files with **Open file…**, from the **Recent** list, or by pasting a path
 and pressing Enter. Without a desktop file dialog, an in-app browser opens (click
