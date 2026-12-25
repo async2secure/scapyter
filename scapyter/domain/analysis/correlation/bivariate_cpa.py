@@ -244,10 +244,12 @@ class BivariateCpaService:
             np.empty((self._trace_range.count, w.count), dtype=np.float32) for w in self._windows
         ]
         known_parts, results = [], []
-        known = chunk_iter = result = None
-        torch = self._find_gpu()
-        pool = blas = None
+        known = leakage = blocks = result = None
+        self._torch = self._find_gpu()
+        self._pool = self._blas = None
         try:
+            # Each step does one block of work, so progress moves and Cancel
+            # (raised from on_progress) is noticed after every block.
             for model, part in track(
                 steps, desc="Bivariate CPA", unit="step", on_progress=on_progress
             ):
@@ -259,22 +261,8 @@ class BivariateCpaService:
                     windows = [_standardize(traces) for traces in windows]
                 if part.start == 0:  # the first block of a byte
                     leakage = model.calculate(known)
-                    if torch is not None:
-                        try:
-                            products = _ByteProducts(
-                                leakage, *windows, self._max_classes, torch=torch
-                            )
-                            chunk_iter = iter([products.strongest(c) for c in chunks])
-                            self.used_gpu = True
-                        except GpuUnavailable as exc:
-                            self.gpu_problem = str(exc)
-                            torch = None  # the rest of the run stays on the CPU
-                    if torch is None:
-                        if pool is None:
-                            pool = ThreadPoolExecutor(WORKERS)
-                            blas = threadpool_limits(1, user_api="blas")
-                        products = _ByteProducts(leakage, *windows, self._max_classes)
-                        chunk_iter = iter(list(pool.map(products.strongest, chunks)))
+                    blocks = self._blocks(leakage, windows, chunks)
+                    position = 0
                     shape = (len(list(model.key_byte_guesses)), first_window.count)
                     result = BivariateByteResult(
                         byte_index=model.byte_location,
@@ -283,14 +271,41 @@ class BivariateCpaService:
                         partner_samples=np.zeros(shape, dtype=np.int64),
                     )
                     results.append(result)
-                corr, partner = next(chunk_iter)
+                try:
+                    corr, partner = next(blocks)
+                except GpuUnavailable as exc:  # e.g. out of memory part-way through
+                    self.gpu_problem = str(exc)
+                    self._torch = None  # the rest of the run stays on the CPU
+                    blocks = self._blocks(leakage, windows, chunks[position:])
+                    corr, partner = next(blocks)
+                if self._torch is not None:
+                    self.used_gpu = True
+                position += 1
                 result.corr_matrix[:, part] = corr
                 result.partner_samples[:, part] = second_window.start + partner
         finally:
-            if pool is not None:
-                pool.shutdown(cancel_futures=True)  # when cancelled: skip what is queued
-                blas.restore_original_limits()
+            if self._pool is not None:
+                self._pool.shutdown(cancel_futures=True)  # when cancelled: skip what is queued
+                self._blas.restore_original_limits()
         return results
+
+    def _blocks(self, leakage: np.ndarray, windows: list[np.ndarray], chunks: list[slice]):
+        """Yields ``strongest`` of each chunk in turn. On the GPU each block is
+        computed when asked for; on the CPU all are handed to the threads at
+        once and yielded as they finish, in order."""
+        if self._torch is not None:
+            try:
+                products = _ByteProducts(leakage, *windows, self._max_classes, torch=self._torch)
+            except GpuUnavailable as exc:
+                self.gpu_problem = str(exc)
+                self._torch = None  # the rest of the run stays on the CPU
+            else:
+                return (products.strongest(chunk) for chunk in chunks)
+        if self._pool is None:
+            self._pool = ThreadPoolExecutor(WORKERS)
+            self._blas = threadpool_limits(1, user_api="blas")
+        products = _ByteProducts(leakage, *windows, self._max_classes)
+        return self._pool.map(products.strongest, chunks)
 
     def _read(self, batch_range: Range, windows: list[np.ndarray]) -> np.ndarray:
         """Fill the batch's rows of both windows; returns its known data."""
