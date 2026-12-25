@@ -44,7 +44,10 @@ def _model(config: AnalysisConfig) -> str:
     if isinstance(config, (CpaConfig, SnrConfig)):
         target = merged_target(config.target)
         leakage = LEAKAGE_TAGS.get(config.leakage_function, config.leakage_function)
-        return f"{config.ANALYSIS}_{TARGET_TAGS.get(target, target)}-{config.data_source}_{leakage}"
+        analysis = config.ANALYSIS
+        if isinstance(config, CpaConfig) and config.order != 1:
+            analysis += f"-order{config.order}"
+        return f"{analysis}_{TARGET_TAGS.get(target, target)}-{config.data_source}_{leakage}"
     if isinstance(config, ChosenConfig):
         return f"{config.mode}-{config.data_field}"
     if isinstance(config, TvlaConfig):

@@ -192,6 +192,11 @@ def cpa_notebook(config: CpaConfig) -> nbformat.NotebookNode:
     known_key = config.known_key_bytes
     known_key_expr = "None" if known_key is None else f"bytes.fromhex({known_key.hex()!r})"
     first_byte = config.byte_locations[0]
+    correlation_module, correlation_class = (
+        ("second_order_cpa", "SecondOrderCpaCorrelation")
+        if config.order == 2
+        else ("cpa", "CpaCorrelation")
+    )
 
     keyed = KEYED_TARGETS.get(config.target)
     if keyed is None:
@@ -214,7 +219,7 @@ def cpa_notebook(config: CpaConfig) -> nbformat.NotebookNode:
                     *numpy_import,
                     "from scapyter.application.analysis.correlation.multiple_correlation_service import MultiCorrelationService",
                     "from scapyter.application.trace.trace_batch_service import TraceBatchService",
-                    "from scapyter.domain.analysis.correlation.cpa import CpaCorrelation",
+                    f"from scapyter.domain.analysis.correlation.{correlation_module} import {correlation_class}",
                     "from scapyter.domain.analysis.correlation.key_ranking import best_guess, key_rank, ranked_candidates",
                     "from scapyter.domain.analysis.correlation.value_objects.correlation_functions import CorrelationFunction",
                     f"from scapyter.domain.leakage_functions.leakage_functions import {config.leakage_function}",
@@ -237,7 +242,7 @@ def cpa_notebook(config: CpaConfig) -> nbformat.NotebookNode:
                     *_key_guess_lines(config, config.byte_locations),
                     "correlation_functions = [",
                     "    CorrelationFunction(",
-                    "        correlation=CpaCorrelation(),",
+                    f"        correlation={correlation_class}(),",
                     "        leakage_model=LeakageModel(",
                     f"            target={target_expr},",
                     f"            leakage_function={config.leakage_function}(),",

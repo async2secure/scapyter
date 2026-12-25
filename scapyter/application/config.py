@@ -331,6 +331,9 @@ class CpaConfig(AnalysisConfig):
     "0x00-0x0F, 0x2B").
     round_key: hex round key (16 bytes) that a KEYED_TARGETS target needs,
     e.g. K0 for DecryptRound13HD; must be None for other targets.
+    order: 1 correlates with the samples; 2 with their squared distance from the
+    mean (univariate second order, for masked implementations that handle both
+    shares at the same time).
     """
 
     ANALYSIS: ClassVar[str] = "cpa"
@@ -342,10 +345,13 @@ class CpaConfig(AnalysisConfig):
     known_key: str | None = None
     key_guesses: str = "all"
     round_key: str | None = None
+    order: int = 1
 
     def __post_init__(self):
         super().__post_init__()
         _check_model_fields(self, allow_keyed=True)
+        if self.order not in (1, 2):
+            raise ValueError(f"order must be 1 or 2, not {self.order!r}")
 
         if self.round_key is not None and self.round_key.strip() == "":
             object.__setattr__(self, "round_key", None)

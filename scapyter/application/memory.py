@@ -53,12 +53,16 @@ def estimate_elastic(sample_count: int, band: int, batch_size: int, threads: int
 
 
 def estimate_cpa(
-    byte_count: int, guess_count: int, sample_count: int, batch_size: int
+    byte_count: int, guess_count: int, sample_count: int, batch_size: int, order: int = 1
 ) -> MemoryEstimate:
     correlation = byte_count * guess_count * sample_count * 8
     # accumulators + numerator/denominator/result while computing,
     # plus mean/variance of the traces
-    return MemoryEstimate(3 * correlation + 3 * 8 * sample_count, _batch_bytes(batch_size, sample_count))
+    accumulators = 3 * correlation + 3 * 8 * sample_count
+    if order == 2:
+        # a second matrix per byte, plus shift and four power sums per byte
+        accumulators += correlation + 5 * byte_count * 8 * sample_count
+    return MemoryEstimate(accumulators, _batch_bytes(batch_size, sample_count))
 
 
 def estimate_chosen(

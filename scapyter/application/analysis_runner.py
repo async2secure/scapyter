@@ -55,6 +55,7 @@ from scapyter.domain.analysis.correlation.key_ranking import (
     key_rank,
     peak_correlations,
 )
+from scapyter.domain.analysis.correlation.second_order_cpa import SecondOrderCpaCorrelation
 from scapyter.domain.analysis.correlation.value_objects.correlation_functions import (
     CorrelationFunction,
 )
@@ -302,6 +303,10 @@ class CpaReport(KeyRecoveryReport):
     results: list[CpaByteResult]
 
     @property
+    def score_label(self) -> str:
+        return "Second-order correlation" if self.config.order == 2 else "Correlation"
+
+    @property
     def sample_start(self) -> int:
         return self.range_parameters.sample_range.start
 
@@ -313,9 +318,10 @@ class CpaReport(KeyRecoveryReport):
 def build_correlation_functions(config: CpaConfig) -> list[CorrelationFunction]:
     target = config.build_target()  # keyed targets get config.round_key
     leakage_function = LEAKAGE_FUNCTIONS[config.leakage_function]()
+    correlation_class = SecondOrderCpaCorrelation if config.order == 2 else CpaCorrelation
     return [
         CorrelationFunction(
-            correlation=CpaCorrelation(),
+            correlation=correlation_class(),
             leakage_model=LeakageModel(
                 target=target,
                 leakage_function=leakage_function,
@@ -1282,7 +1288,9 @@ def estimate_memory(config: AnalysisConfig, trace_count: int, sample_count: int)
         return estimate_snr(len(config.byte_locations), classes, samples, config.batch_size)
     guesses = KeyGuessSpec.parse(config.key_guesses).count
     if isinstance(config, CpaConfig):
-        return estimate_cpa(len(config.byte_locations), guesses, samples, config.batch_size)
+        return estimate_cpa(
+            len(config.byte_locations), guesses, samples, config.batch_size, config.order
+        )
     if isinstance(config, ChosenConfig):
         # groups run one after another, but every byte's result is kept;
         # auto-detected groups may hold all 16 bytes

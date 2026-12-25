@@ -33,6 +33,8 @@ run_gui.bat data\smart-card-project\smart_card_project.sx    # Windows (or doubl
   **Progressive step** to also plot max |t| against the number of traces.
 - **CPA**: key recovery with a rank table and per-byte correlation plots. Enter
   a known key to see the rank of the correct byte.
+  **Order: second** correlates with the squared distance from the mean, for
+  masked implementations that handle both shares at the same time.
 - **Chosen input**: chosen-plaintext / chosen-ciphertext register attacks
   (round 1, last round, round 2 with K0, AES-256 round 13 with K14). The trace
   blocks for each key byte are detected automatically and can be edited.

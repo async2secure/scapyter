@@ -1940,6 +1940,18 @@ class CpaTab(KnownKeyRedraw, AnalysisTab):
         self.leakage_function = pn.widgets.Select(
             label="Leakage model", options=list(LEAKAGE_FUNCTIONS), value="HammingWeight", width=150
         )
+        self.order = pn.widgets.Select(
+            label="Order",
+            options={"First order": 1, "Second order (univariate)": 2},
+            value=1,
+            width=210,
+            description=(
+                "First order: correlate with the samples. Second order: with their "
+                "squared distance from the mean, for a masked card that handles both "
+                "shares at the same time. Needs many more traces, captured without "
+                "averaging. It does not find shares handled at different times."
+            ),
+        )
         self.byte_locations = pn.widgets.MultiChoice(
             label="Key bytes",
             options=list(range(16)),
@@ -1996,6 +2008,7 @@ class CpaTab(KnownKeyRedraw, AnalysisTab):
             self.data_source.select,
             self.target,
             self.leakage_function,
+            self.order,
             self.byte_locations,
             pn.Row(self.round_key, self.use_recovered),
             self.known_key.row(),
@@ -2003,7 +2016,7 @@ class CpaTab(KnownKeyRedraw, AnalysisTab):
         ]
 
     def memory_widgets(self):
-        return [self.byte_locations, self.key_guesses, self.known_key.text]
+        return [self.byte_locations, self.key_guesses, self.known_key.text, self.order]
 
     def extra_sections(self) -> list:
         return [self.data_source.note]
@@ -2019,6 +2032,7 @@ class CpaTab(KnownKeyRedraw, AnalysisTab):
             known_key=self.known_key.value,
             key_guesses=self.key_guesses.value.strip() or "all",
             round_key=(self.round_key.value.strip() or None) if keyed else None,
+            order=self.order.value,
         )
 
     def apply_config(self, config: CpaConfig) -> None:
@@ -2029,6 +2043,7 @@ class CpaTab(KnownKeyRedraw, AnalysisTab):
         self.known_key.value = config.known_key
         self.key_guesses.value = config.key_guesses
         self.round_key.value = config.round_key or ""
+        self.order.value = config.order
 
     def run_analysis(self, config, on_progress) -> CpaReport:
         return run_cpa(config, on_progress=on_progress)
