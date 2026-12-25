@@ -17,6 +17,7 @@ Layout::
     CPA, chosen:
             /bytes/NN/corr_matrix      (guesses, samples)
             /bytes/NN/key_candidates   (guesses,)
+            /bytes/NN/partner_samples  (guesses, samples), bivariate CPA only
             root attrs: trace_range, sample_range; chosen also groups (JSON)
 
 Correlation matrices are stored as float32 by default (half the size; far
@@ -45,6 +46,7 @@ from scapyter.application.config import (
     TvlaConfig,
     config_from_json,
 )
+from scapyter.domain.analysis.correlation.bivariate_cpa import BivariateByteResult
 from scapyter.domain.tvla.value_objects import TvlaResult
 from scapyter.domain.value_object import CpaByteResult, KeyByteGuesses, Range, RangeParameters
 
@@ -209,17 +211,24 @@ def _write_key_recovery(hf: h5py.File, report, corr_dtype) -> None:
             # one chunk per guess row: reading a few guesses stays cheap
             chunks=(1, corr.shape[1]) if corr.ndim == 2 and corr.size else None,
         )
+        if isinstance(result, BivariateByteResult):
+            byte.create_dataset("partner_samples", data=result.partner_samples)
 
 
 def _read_key_recovery(hf: h5py.File, config):
     results = []
     for name in sorted(hf["bytes"]):
         byte = hf["bytes"][name]
+        result_class, extra = CpaByteResult, {}
+        if "partner_samples" in byte:
+            result_class = BivariateByteResult
+            extra = {"partner_samples": byte["partner_samples"][()]}
         results.append(
-            CpaByteResult(
+            result_class(
                 byte_index=int(byte.attrs["byte_index"]),
                 key_candidates=KeyByteGuesses([int(v) for v in byte["key_candidates"][()]]),
                 corr_matrix=byte["corr_matrix"][()],
+                **extra,
             )
         )
     range_parameters = _read_ranges(hf)

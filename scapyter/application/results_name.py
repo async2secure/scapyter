@@ -45,7 +45,9 @@ def _model(config: AnalysisConfig) -> str:
         target = merged_target(config.target)
         leakage = LEAKAGE_TAGS.get(config.leakage_function, config.leakage_function)
         analysis = config.ANALYSIS
-        if isinstance(config, CpaConfig) and config.order != 1:
+        if isinstance(config, CpaConfig) and config.second_window is not None:
+            analysis += "-bivariate"
+        elif isinstance(config, CpaConfig) and config.order != 1:
             analysis += f"-order{config.order}"
         return f"{analysis}_{TARGET_TAGS.get(target, target)}-{config.data_source}_{leakage}"
     if isinstance(config, ChosenConfig):
@@ -63,8 +65,11 @@ def results_name(config: AnalysisConfig, trace_count: int, sample_count: int) ->
         first = min(group.trace_range.start for group in config.groups)
         last = max(group.trace_range.end for group in config.groups)
     start, end = ranges.sample_range.as_tuple
+    samples = f"{start}-{end}"
+    if isinstance(config, CpaConfig) and config.second_window is not None:
+        samples += f"x{config.second_window.start}-{config.second_window.end}"
     stem = Path(config.file_path).stem[:_MAX_STEM]
-    return f"{stem}_{_clean(_model(config))}_traces{first}-{last}_samples{start}-{end}.h5"
+    return f"{stem}_{_clean(_model(config))}_traces{first}-{last}_samples{samples}.h5"
 
 
 def free_path(path: str | Path) -> Path:

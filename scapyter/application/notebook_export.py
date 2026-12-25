@@ -198,6 +198,13 @@ def cpa_notebook(config: CpaConfig) -> nbformat.NotebookNode:
         else ("cpa", "CpaCorrelation")
     )
 
+    window = config.second_window
+    guesses_expr = (
+        "KeyByteGuesses.from_full256_range()"
+        if KeyGuessSpec.parse(config.key_guesses).kind == "all"
+        else "KeyByteGuesses(key_guesses[byte_location])"
+    )
+
     keyed = KEYED_TARGETS.get(config.target)
     if keyed is None:
         round_key_lines, target_expr, numpy_import = [], f"{config.target}()", []
@@ -210,6 +217,59 @@ def cpa_notebook(config: CpaConfig) -> nbformat.NotebookNode:
         target_expr = f"{config.target}({keyed.round_key_kwarg}=round_key)"
         numpy_import = ["import numpy as np"]
 
+    model_lines = [
+        "LeakageModel(",
+        f"    target={target_expr},",
+        f"    leakage_function={config.leakage_function}(),",
+        "    byte_location=byte_location,",
+        f"    key_byte_guesses={guesses_expr},",
+        ")",
+    ]
+    if window is None:
+        service_imports = [
+            "from scapyter.application.analysis.correlation.multiple_correlation_service import MultiCorrelationService",
+            "from scapyter.application.trace.trace_batch_service import TraceBatchService",
+            f"from scapyter.domain.analysis.correlation.{correlation_module} import {correlation_class}",
+            "from scapyter.domain.analysis.correlation.value_objects.correlation_functions import CorrelationFunction",
+        ]
+        run_lines = [
+            "correlation_functions = [",
+            "    CorrelationFunction(",
+            f"        correlation={correlation_class}(),",
+            f"        leakage_model={model_lines[0]}",
+            *(f"        {line}" for line in model_lines[1:-1]),
+            "        ),",
+            "    )",
+            "    for byte_location in byte_locations",
+            "]",
+            "",
+            "service = MultiCorrelationService(",
+            "    trace_batch_service=TraceBatchService(range_parameters, reader),",
+            f"    data_source={config.data_source!r},  # metadata field with the known data",
+            ")",
+            f"results = service.run(correlation_functions, batch_size={config.batch_size})",
+        ]
+    else:
+        service_imports = [
+            "from scapyter.domain.analysis.correlation.bivariate_cpa import BivariateCpaService",
+        ]
+        run_lines = [
+            "leakage_models = [",
+            *(f"    {line}" for line in model_lines),
+            "    for byte_location in byte_locations",
+            "]",
+            "",
+            "# centred products of every sample of the sample range with every sample of the",
+            "# second window; the results hold the strongest partner (result.partner_samples)",
+            "service = BivariateCpaService(",
+            "    reader,",
+            "    range_parameters,",
+            f"    second_window=Range({window.start}, {window.end}),",
+            f"    data_source={config.data_source!r},  # metadata field with the known data",
+            ")",
+            f"results = service.run(leakage_models, batch_size={config.batch_size})",
+        ]
+
     cells = [
         new_markdown_cell(_config_markdown("Correlation power analysis", config)),
         new_code_cell(
@@ -217,11 +277,8 @@ def cpa_notebook(config: CpaConfig) -> nbformat.NotebookNode:
                 config,
                 [
                     *numpy_import,
-                    "from scapyter.application.analysis.correlation.multiple_correlation_service import MultiCorrelationService",
-                    "from scapyter.application.trace.trace_batch_service import TraceBatchService",
-                    f"from scapyter.domain.analysis.correlation.{correlation_module} import {correlation_class}",
+                    *service_imports,
                     "from scapyter.domain.analysis.correlation.key_ranking import best_guess, key_rank, ranked_candidates",
-                    "from scapyter.domain.analysis.correlation.value_objects.correlation_functions import CorrelationFunction",
                     f"from scapyter.domain.leakage_functions.leakage_functions import {config.leakage_function}",
                     "from scapyter.domain.leakage_model.leakage_model import LeakageModel",
                     *_previous_trace_imports(config.target),
@@ -240,28 +297,7 @@ def cpa_notebook(config: CpaConfig) -> nbformat.NotebookNode:
                     "",
                     *round_key_lines,
                     *_key_guess_lines(config, config.byte_locations),
-                    "correlation_functions = [",
-                    "    CorrelationFunction(",
-                    f"        correlation={correlation_class}(),",
-                    "        leakage_model=LeakageModel(",
-                    f"            target={target_expr},",
-                    f"            leakage_function={config.leakage_function}(),",
-                    "            byte_location=byte_location,",
-                    "            key_byte_guesses=" + (
-                        "KeyByteGuesses.from_full256_range(),"
-                        if KeyGuessSpec.parse(config.key_guesses).kind == "all"
-                        else "KeyByteGuesses(key_guesses[byte_location]),"
-                    ),
-                    "        ),",
-                    "    )",
-                    "    for byte_location in byte_locations",
-                    "]",
-                    "",
-                    "service = MultiCorrelationService(",
-                    "    trace_batch_service=TraceBatchService(range_parameters, reader),",
-                    f"    data_source={config.data_source!r},  # metadata field with the known data",
-                    ")",
-                    f"results = service.run(correlation_functions, batch_size={config.batch_size})",
+                    *run_lines,
                 ]
             )
         ),

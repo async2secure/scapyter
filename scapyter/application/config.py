@@ -334,6 +334,9 @@ class CpaConfig(AnalysisConfig):
     order: 1 correlates with the samples; 2 with their squared distance from the
     mean (univariate second order, for masked implementations that handle both
     shares at the same time).
+    second_window: with order 2, a second sample range: correlate with the
+    centred product of every sample of ``sample_range`` with every sample of this
+    one (bivariate, for shares handled at different times). Keep both small.
     """
 
     ANALYSIS: ClassVar[str] = "cpa"
@@ -346,12 +349,20 @@ class CpaConfig(AnalysisConfig):
     key_guesses: str = "all"
     round_key: str | None = None
     order: int = 1
+    second_window: Range | None = None
 
     def __post_init__(self):
         super().__post_init__()
         _check_model_fields(self, allow_keyed=True)
         if self.order not in (1, 2):
             raise ValueError(f"order must be 1 or 2, not {self.order!r}")
+        window = _range_from_json(self.second_window)
+        object.__setattr__(self, "second_window", window)
+        if window is not None:
+            if self.order != 2:
+                raise ValueError("second_window needs order 2")
+            if window.start < 0 or not window.is_valid:
+                raise ValueError(f"second_window {window.as_tuple} is not a valid range")
 
         if self.round_key is not None and self.round_key.strip() == "":
             object.__setattr__(self, "round_key", None)
@@ -384,6 +395,17 @@ class CpaConfig(AnalysisConfig):
         if self.round_key is None:
             return None
         return _parse_hex(self.round_key, "round_key")
+
+    def resolve_ranges(self, trace_count: int, sample_count: int) -> RangeParameters:
+        if self.second_window is not None and self.second_window.end > sample_count:
+            raise ValueError(
+                f"second_window {self.second_window.as_tuple} exceeds the file's "
+                f"{sample_count} samples"
+            )
+        return super().resolve_ranges(trace_count, sample_count)
+
+    def to_dict(self) -> dict:
+        return {**super().to_dict(), "second_window": _range_to_json(self.second_window)}
 
     def build_target(self) -> Target:
         return build_target(self.target, self.round_key_bytes)

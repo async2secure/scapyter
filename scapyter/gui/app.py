@@ -106,6 +106,7 @@ from scapyter.application.metadata_inspection import (
 )
 from scapyter.application.notebook_export import config_to_notebook, notebook_to_bytes
 from scapyter.application.results_io import load_report, save_report
+from scapyter.domain.analysis.correlation.bivariate_cpa import BivariateByteResult
 from scapyter.domain.analysis.correlation.key_ranking import ranked_candidates
 from scapyter.domain.key_scheduler import key_rounds, round_keys
 from scapyter.domain.progress import AnalysisCancelled
@@ -1891,6 +1892,10 @@ def rank_table(report: KeyRecoveryReport, top_n: int = 3) -> pd.DataFrame:
             row["traces"] = traces.get(result.byte_index, "")
         for i, (candidate, score) in enumerate(ranked[:top_n], start=1):
             row[f"#{i}"] = f"{candidate:02X} ({score:.3f})"
+        if isinstance(result, BivariateByteResult):
+            best = list(result.key_candidates).index(ranked[0][0])
+            pair = result.best_pair(best, report.sample_start)
+            row["samples of #1"] = f"{pair[0]} × {pair[1]}"
         if len(ranked) > 1 and ranked[1][1] > 0:
             row["margin"] = round(ranked[0][1] / ranked[1][1], 3)
         if key is not None:
@@ -1929,6 +1934,9 @@ class KnownKeyRedraw:
         self.show_report(updated)
 
 
+BIVARIATE = "bivariate"  # in the Order dropdown: order 2 with a second window
+
+
 class CpaTab(KnownKeyRedraw, AnalysisTab):
     analysis_name = "cpa"
     config_type = CpaConfig
@@ -1942,16 +1950,31 @@ class CpaTab(KnownKeyRedraw, AnalysisTab):
         )
         self.order = pn.widgets.Select(
             label="Order",
-            options={"First order": 1, "Second order (univariate)": 2},
+            options={
+                "First order": 1,
+                "Second order (univariate)": 2,
+                "Second order (bivariate)": BIVARIATE,
+            },
             value=1,
             width=210,
             description=(
-                "First order: correlate with the samples. Second order: with their "
-                "squared distance from the mean, for a masked card that handles both "
-                "shares at the same time. Needs many more traces, captured without "
-                "averaging. It does not find shares handled at different times."
+                "First order: correlate with the samples. Second order is for masked "
+                "cards and needs many more traces, captured without averaging. "
+                "Univariate: both shares handled at the same time. Bivariate: shares "
+                "handled at different times; combines every sample of the sample "
+                "range with every sample of a second window, so keep both small."
             ),
         )
+        self.window2_start = pn.widgets.IntInput(label="Window 2 start", value=0, start=0, width=120)
+        self.window2_end = pn.widgets.IntInput(label="Window 2 end", value=0, start=0, width=120)
+        self.window2_from_range = pn.widgets.Button(
+            label="Use sample range", width=150, align="end",
+            description="Copy the sample range selected above to window 2; then select "
+            "the first window as the sample range",
+        )
+        self.window2_from_range.on_click(self._copy_window2)
+        self.order.param.watch(self._sync_window2, "value")
+        self._sync_window2()
         self.byte_locations = pn.widgets.MultiChoice(
             label="Key bytes",
             options=list(range(16)),
@@ -1982,6 +2005,14 @@ class CpaTab(KnownKeyRedraw, AnalysisTab):
         if keyed is not None:
             self.round_key.label = f"Round key {keyed.round_key_name} (hex)"
 
+    def _sync_window2(self, event=None) -> None:
+        for widget in (self.window2_start, self.window2_end, self.window2_from_range):
+            widget.visible = self.order.value == BIVARIATE
+
+    def _copy_window2(self, event=None) -> None:
+        self.window2_start.value = self.ranges.sample_start.value
+        self.window2_end.value = self.ranges.sample_end.value
+
     def _use_recovered_key(self, event=None) -> None:
         """Two-stage attacks: take the key the previous run recovered (e.g. K0
         from DecryptLastRoundHD) as the round key of this one."""
@@ -2009,6 +2040,7 @@ class CpaTab(KnownKeyRedraw, AnalysisTab):
             self.target,
             self.leakage_function,
             self.order,
+            pn.Row(self.window2_start, self.window2_end, self.window2_from_range),
             self.byte_locations,
             pn.Row(self.round_key, self.use_recovered),
             self.known_key.row(),
@@ -2016,13 +2048,17 @@ class CpaTab(KnownKeyRedraw, AnalysisTab):
         ]
 
     def memory_widgets(self):
-        return [self.byte_locations, self.key_guesses, self.known_key.text, self.order]
+        return [
+            self.byte_locations, self.key_guesses, self.known_key.text, self.order,
+            self.window2_start, self.window2_end,
+        ]
 
     def extra_sections(self) -> list:
         return [self.data_source.note]
 
     def build_config(self, **common) -> CpaConfig:
         keyed = self.target.value in KEYED_TARGETS
+        bivariate = self.order.value == BIVARIATE
         return CpaConfig(
             **common,
             data_source=self.data_source.value,
@@ -2032,7 +2068,11 @@ class CpaTab(KnownKeyRedraw, AnalysisTab):
             known_key=self.known_key.value,
             key_guesses=self.key_guesses.value.strip() or "all",
             round_key=(self.round_key.value.strip() or None) if keyed else None,
-            order=self.order.value,
+            order=2 if bivariate else self.order.value,
+            second_window=(
+                Range(self.window2_start.value or 0, self.window2_end.value or 0)
+                if bivariate else None
+            ),
         )
 
     def apply_config(self, config: CpaConfig) -> None:
@@ -2043,13 +2083,23 @@ class CpaTab(KnownKeyRedraw, AnalysisTab):
         self.known_key.value = config.known_key
         self.key_guesses.value = config.key_guesses
         self.round_key.value = config.round_key or ""
-        self.order.value = config.order
+        self.order.value = config.order if config.second_window is None else BIVARIATE
+        if config.second_window is not None:
+            self.window2_start.value, self.window2_end.value = config.second_window.as_tuple
 
     def run_analysis(self, config, on_progress) -> CpaReport:
         return run_cpa(config, on_progress=on_progress)
 
     def show_report(self, report: CpaReport) -> None:
-        self.results[:] = self.view.show(report)
+        note = ""
+        if report.pair_count is not None:
+            window = report.config.second_window
+            note = (
+                f"{report.pair_count:,} sample pairs tried; noise alone can reach about "
+                f"{report.bivariate_noise_level:.3f}. Each point is the strongest partner "
+                f"in window 2 ({window.start}–{window.end})."
+            )
+        self.results[:] = self.view.show(report, note)
 
 
 class SnrTab(AnalysisTab):

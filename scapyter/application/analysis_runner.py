@@ -40,6 +40,7 @@ from scapyter.application.key_guesses import KeyGuessSpec
 from scapyter.application.metadata_inspection import check_known_data
 from scapyter.application.memory import (
     MemoryEstimate,
+    estimate_bivariate_cpa,
     estimate_chosen,
     estimate_cpa,
     estimate_elastic,
@@ -49,6 +50,7 @@ from scapyter.application.memory import (
     estimate_tvla,
 )
 from scapyter.application.trace.trace_batch_service import TraceBatchService
+from scapyter.domain.analysis.correlation.bivariate_cpa import BivariateCpaService, noise_level
 from scapyter.domain.analysis.correlation.cpa import CpaCorrelation
 from scapyter.domain.analysis.correlation.key_ranking import (
     best_guess,
@@ -307,6 +309,18 @@ class CpaReport(KeyRecoveryReport):
         return "Second-order correlation" if self.config.order == 2 else "Correlation"
 
     @property
+    def pair_count(self) -> int | None:
+        """Sample pairs tried by a bivariate run; None for the others."""
+        window = self.config.second_window
+        return None if window is None else self.range_parameters.sample_range.count * window.count
+
+    @property
+    def bivariate_noise_level(self) -> float:
+        """About the highest |correlation| noise alone gives over all pairs and guesses."""
+        guesses = max(len(r.corr_matrix) for r in self.results)
+        return noise_level(self.range_parameters.trace_range.count, self.pair_count * guesses)
+
+    @property
     def sample_start(self) -> int:
         return self.range_parameters.sample_range.start
 
@@ -315,21 +329,25 @@ class CpaReport(KeyRecoveryReport):
         return self.config.known_key_bytes
 
 
-def build_correlation_functions(config: CpaConfig) -> list[CorrelationFunction]:
+def build_leakage_models(config: CpaConfig) -> list[LeakageModel]:
     target = config.build_target()  # keyed targets get config.round_key
     leakage_function = LEAKAGE_FUNCTIONS[config.leakage_function]()
-    correlation_class = SecondOrderCpaCorrelation if config.order == 2 else CpaCorrelation
     return [
-        CorrelationFunction(
-            correlation=correlation_class(),
-            leakage_model=LeakageModel(
-                target=target,
-                leakage_function=leakage_function,
-                byte_location=byte_location,
-                key_byte_guesses=config.guesses_for(byte_location),
-            ),
+        LeakageModel(
+            target=target,
+            leakage_function=leakage_function,
+            byte_location=byte_location,
+            key_byte_guesses=config.guesses_for(byte_location),
         )
         for byte_location in config.byte_locations
+    ]
+
+
+def build_correlation_functions(config: CpaConfig) -> list[CorrelationFunction]:
+    correlation_class = SecondOrderCpaCorrelation if config.order == 2 else CpaCorrelation
+    return [
+        CorrelationFunction(correlation=correlation_class(), leakage_model=model)
+        for model in build_leakage_models(config)
     ]
 
 
@@ -343,18 +361,20 @@ def run_cpa(
             reader, config.data_source, config.target, config.byte_locations,
             range_parameters.trace_range,
         )
+        reader = _reader_for_target(reader, config)
 
-        service = MultiCorrelationService(
-            trace_batch_service=TraceBatchService(
-                range_parameters, _reader_for_target(reader, config)
-            ),
-            data_source=config.data_source,  # any metadata field
-        )
-        results = service.run(
-            build_correlation_functions(config),
-            batch_size=config.batch_size,
-            on_progress=on_progress,
-        )
+        if config.second_window is not None:
+            service = BivariateCpaService(
+                reader, range_parameters, config.second_window, config.data_source
+            )
+            models = build_leakage_models(config)
+        else:
+            service = MultiCorrelationService(
+                trace_batch_service=TraceBatchService(range_parameters, reader),
+                data_source=config.data_source,  # any metadata field
+            )
+            models = build_correlation_functions(config)
+        results = service.run(models, batch_size=config.batch_size, on_progress=on_progress)
 
     return CpaReport(config=config, range_parameters=range_parameters, results=results)
 
@@ -1287,6 +1307,11 @@ def estimate_memory(config: AnalysisConfig, trace_count: int, sample_count: int)
         classes = SNR_CLASSES.get(config.leakage_function, 256)
         return estimate_snr(len(config.byte_locations), classes, samples, config.batch_size)
     guesses = KeyGuessSpec.parse(config.key_guesses).count
+    if isinstance(config, CpaConfig) and config.second_window is not None:
+        traces = config.resolve_ranges(trace_count, sample_count).trace_range.count
+        return estimate_bivariate_cpa(
+            len(config.byte_locations), guesses, traces, samples, config.second_window.count
+        )
     if isinstance(config, CpaConfig):
         return estimate_cpa(
             len(config.byte_locations), guesses, samples, config.batch_size, config.order

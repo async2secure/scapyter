@@ -12,6 +12,9 @@ Two things grow with the record length:
 
 from dataclasses import dataclass
 
+from scapyter.domain.analysis.correlation.bivariate_cpa import BLOCK_VALUES
+from scapyter.domain.analysis.correlation.input_sum_correlation import WORKERS
+
 BYTES_PER_BATCH_SAMPLE = 48  # float32 read + float64 copies in the services
 
 
@@ -63,6 +66,20 @@ def estimate_cpa(
         # a second matrix per byte, plus shift and four power sums per byte
         accumulators += correlation + 5 * byte_count * 8 * sample_count
     return MemoryEstimate(accumulators, _batch_bytes(batch_size, sample_count))
+
+
+def estimate_bivariate_cpa(
+    byte_count: int, guess_count: int, trace_count: int, first_samples: int, second_samples: int
+) -> MemoryEstimate:
+    # both windows of every trace: standardized, reordered for the current byte,
+    # and once more while preparing or squared; the modeled leakage twice
+    traces = trace_count * 8 * (3 * (first_samples + second_samples) + 2 * guess_count)
+    # correlation and partner sample per guess and sample of the first window
+    results = byte_count * guess_count * first_samples * 16
+    # a few work arrays of (guesses or classes) x pairs per thread, at least one
+    # sample of the first window wide
+    block = WORKERS * 4 * 8 * max(BLOCK_VALUES, 256 * second_samples)
+    return MemoryEstimate(traces + results, block)
 
 
 def estimate_chosen(
