@@ -113,6 +113,9 @@ from scapyter.domain.key_scheduler import key_rounds, round_keys
 from scapyter.domain.progress import AnalysisCancelled
 from scapyter.domain.signal_processing.filters import BAND_KINDS, FilterSpec, to_db
 from scapyter.domain.value_object import Range
+from scapyter.gui.notification_settings import load_settings
+from scapyter.gui.notifications_tab import NotificationsTab
+from scapyter.gui.notifier import notify_run
 from scapyter.gui.plotting import (
     RangeSelector,
     correlation_figure,
@@ -1195,10 +1198,28 @@ def progress_status(fraction: float, elapsed: float) -> str:
     return text + f" · ETA {format_duration(remaining)}"
 
 
+DISPLAY_NAMES = {
+    "tvla": "TVLA",
+    "cpa": "CPA",
+    "snr": "SNR",
+    "chosen": "Chosen-input attack",
+    "resync": "Resync",
+    "slice": "Slice",
+    "elastic": "Elastic alignment",
+    "filter": "Filter",
+}
+
+
 class AnalysisTab(pn.viewable.Viewer):
     """Common run/cancel/progress, config and results save/load, notebook export."""
 
     analysis_name = ""
+
+    @property
+    def display_name(self) -> str:
+        """The kind of analysis, as notifications name it."""
+        return DISPLAY_NAMES[self.analysis_name]
+
     config_type: type[AnalysisConfig] = AnalysisConfig
     saves_results = True  # False for tabs whose output is a file of their own
     preview_title = "Traces: select the sample range"
@@ -1219,6 +1240,9 @@ class AnalysisTab(pn.viewable.Viewer):
         )
         self.progress_text = pn.pane.Markdown(visible=False, margin=(0, 10))
         self.message = pn.pane.Alert(visible=False, sizing_mode="stretch_width")
+        self.notification_note = pn.pane.Alert(
+            alert_type="warning", visible=False, sizing_mode="stretch_width"
+        )
 
         self.save_config = pn.widgets.FileDownload(
             callback=self._config_file,
@@ -1603,9 +1627,45 @@ class AnalysisTab(pn.viewable.Viewer):
         self.save_results_as.disabled = False
         self.show_report(report)
 
-    async def run_job(self, label: str, job, on_success) -> None:
+    def _reported(self, job, name: str):
+        """``job``, sending a notification when it finishes or fails (not when it
+        is cancelled). This happens in the worker thread, so it does not need the
+        page to be open still."""
+        document = pn.state.curdoc
+
+        def show_problem(reason: str) -> None:  # called from another thread
+            def show() -> None:
+                self.notification_note.object = f"No notification was sent: {reason}."
+                self.notification_note.visible = True
+
+            if document is not None and document.session_context is not None:
+                document.add_next_tick_callback(show)
+            else:
+                show()
+
+        def run(on_progress):
+            started = time.monotonic()
+            failed = True
+            try:
+                result = job(on_progress)
+                failed = False
+                return result
+            except AnalysisCancelled:
+                failed = None
+                raise
+            finally:
+                if failed is not None:
+                    notify_run(
+                        load_settings(), name, time.monotonic() - started, failed, show_problem
+                    )
+
+        return run
+
+    async def run_job(self, label: str, job, on_success, name: str | None = None) -> None:
         """Run ``job(on_progress)`` in a worker thread with the progress bar
-        and Cancel button, then ``on_success(result)``."""
+        and Cancel button, then ``on_success(result)``. ``name`` is what a
+        notification calls it; it must not hold file names or other user data."""
+        self.notification_note.visible = False
         self._cancel.clear()
         self._fraction = 0.0
         self._started = time.monotonic()
@@ -1617,7 +1677,9 @@ class AnalysisTab(pn.viewable.Viewer):
             self._poller = None
 
         try:
-            result = await asyncio.to_thread(job, self._on_progress)
+            result = await asyncio.to_thread(
+                self._reported(job, name or self.display_name), self._on_progress
+            )
         except AnalysisCancelled:
             self._show_message("Cancelled.", "warning")
         except Exception as exc:
@@ -1663,6 +1725,7 @@ class AnalysisTab(pn.viewable.Viewer):
             self.progress,
             self.progress_text,
             self.message,
+            self.notification_note,
             *([self.results_row()] if self.saves_results else []),
             self.results,
             sizing_mode="stretch_width",
@@ -2813,7 +2876,7 @@ class ResyncTab(AnalysisTab):
             size = memory.format_bytes(Path(path).stat().st_size)
             self._show_message(f"Wrote the aligned traces to `{path}` ({size}).", "success")
 
-        await self.run_job("Writing the aligned copy…", job, done)
+        await self.run_job("Writing the aligned copy…", job, done, "Writing aligned traces")
 
     def _set_running(self, running: bool) -> None:
         super()._set_running(running)
@@ -2989,6 +3052,7 @@ class ResyncTab(AnalysisTab):
             "Checking the alignment…",
             lambda on_progress: check_alignment(config, count, on_progress),
             self.show_check,
+            "Alignment check",
         )
 
     def show_check(self, check) -> None:
@@ -3133,6 +3197,7 @@ class ResyncTab(AnalysisTab):
             self.progress,
             self.progress_text,
             self.message,
+            self.notification_note,
             self.results,
             sizing_mode="stretch_width",
         )
@@ -3798,7 +3863,7 @@ class FrequencyTab(AnalysisTab):
             self._spectrum_spec = spec
             self._redraw_spectrum()
 
-        await self.run_job("Computing the spectrum…", job, done)
+        await self.run_job("Computing the spectrum…", job, done, "Spectrum")
 
     def _redraw_spectrum(self) -> None:
         result = self.last_spectrum
@@ -3952,6 +4017,7 @@ class FrequencyTab(AnalysisTab):
             self.progress,
             self.progress_text,
             self.message,
+            self.notification_note,
             spectrum,
             filter_card,
             self.results,
@@ -4261,6 +4327,7 @@ class ScapyterApp(pn.viewable.Viewer):
         self.frequency = FrequencyTab(self.state, on_output=self.project.load)
         self.key_schedule = KeyScheduleTab(self.state)
         self.custom_targets = CustomTargetsTab(on_change=self._on_targets_changed)
+        self.notifications = NotificationsTab()
         if self.target_problems:
             self.custom_targets._show(
                 "Some saved custom targets could not be defined:  \n"
@@ -4309,6 +4376,7 @@ class ScapyterApp(pn.viewable.Viewer):
                 ("Chosen input", self.chosen),
                 ("Key schedule", self.key_schedule),
                 ("Custom targets", self.custom_targets),
+                ("Notifications", self.notifications),
                 dynamic=False,
                 sizing_mode="stretch_width",
             ),
