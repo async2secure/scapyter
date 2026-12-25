@@ -260,6 +260,7 @@ class BivariateCpaService:
                     known = np.concatenate(known_parts)
                     windows = [_standardize(traces) for traces in windows]
                 if part.start == 0:  # the first block of a byte
+                    blocks = None  # free the previous byte's copy of the windows first
                     leakage = model.calculate(known)
                     blocks = self._blocks(leakage, windows, chunks)
                     position = 0

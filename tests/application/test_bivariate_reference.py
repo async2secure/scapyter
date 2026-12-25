@@ -2,6 +2,7 @@
 shares no code with either; and progress, Cancel and fallback within a byte."""
 
 import time
+import weakref
 from types import SimpleNamespace
 
 import numpy as np
@@ -257,3 +258,23 @@ def test_out_of_memory_within_a_byte_finishes_on_the_cpu(monkeypatch):
     assert engine.used_gpu and "out of memory" in engine.gpu_problem
     np.testing.assert_allclose(result.corr_matrix, expected.corr_matrix, atol=1e-6)
     np.testing.assert_array_equal(result.partner_samples, expected.partner_samples)
+
+
+# -- memory ---------------------------------------------------------------- #
+@pytest.mark.parametrize("device", DEVICES)
+def test_one_byte_is_held_at_a_time(device, monkeypatch):
+    """The previous byte's copy of the windows is freed before the next is made."""
+    alive, held = weakref.WeakSet(), []
+    init = bivariate_cpa._ByteProducts.__init__
+
+    def tracked(self, *args, **kwargs):
+        held.append(len(alive))
+        alive.add(self)
+        init(self, *args, **kwargs)
+
+    monkeypatch.setattr(bivariate_cpa._ByteProducts, "__init__", tracked)
+    traces, known = masked(2000)
+    engine = service(traces, known, device)
+    engine.run(two_bytes() + two_bytes(), batch_size=500, on_progress=quiet)
+    assert engine.used_gpu == (device == "gpu")
+    assert held == [0, 0, 0, 0]
