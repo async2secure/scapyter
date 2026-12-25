@@ -8,6 +8,11 @@ the second. Every pair of samples is tried, so the windows must be small.
 Both windows of all traces are held in memory. Only the strongest partner in
 the second window is kept for each key guess and sample of the first, so the
 result has the shape of an ordinary CPA result.
+
+The products can run on the CPU (the default: distinct inputs are summed first,
+then the sums are correlated on several threads) or, for the heavier cases such
+as large windows or a full-block target, on the GPU in float32 (see ``use_gpu``
+on the service). The two give the same result up to float precision.
 """
 
 from concurrent.futures import ThreadPoolExecutor
@@ -16,6 +21,7 @@ from dataclasses import dataclass
 import numpy as np
 from threadpoolctl import threadpool_limits
 
+from scapyter.domain.analysis.correlation.gpu import GpuUnavailable, usable_gpu
 from scapyter.domain.analysis.correlation.input_sum_correlation import WORKERS
 from scapyter.domain.leakage_model.leakage_model import LeakageModel
 from scapyter.domain.progress import ProgressCallback, track
@@ -36,6 +42,9 @@ MAX_CLASSES = 512
 # Blocks run on WORKERS threads with one BLAS thread each, like the chosen-input
 # attack: one product split over all cores makes the threads wait for each other
 BLOCK_VALUES = 1_000_000
+# with use_gpu=None, the GPU is used from this many sample pairs on (first window
+# x second window). Below it the threaded CPU path is already fast.
+AUTO_GPU_PAIRS = 1_000_000
 # relative variance below which a guess, sample or product is constant
 TOLERANCE = 1e-12
 
@@ -72,14 +81,30 @@ def _standardize(values: np.ndarray) -> np.ndarray:
 
 
 class _ByteProducts:
-    """Correlates one byte's leakage with products of the standardized windows."""
+    """Correlates one byte's leakage with products of the standardized windows.
 
-    def __init__(self, leakage: np.ndarray, first, second, max_classes: int):
+    On the CPU distinct leakage rows are summed first (a one-byte target has at
+    most 256). With ``torch`` the per-trace values are kept on the GPU instead
+    and correlated there in float32.
+    """
+
+    def __init__(self, leakage: np.ndarray, first, second, max_classes: int, torch=None):
         self._n = len(leakage)
+        self._torch = torch
+        z = _standardize(leakage)  # (traces, guesses), mean 0 and variance 1
+        if torch is not None:
+            try:
+                self._z = torch.from_numpy(np.ascontiguousarray(z, np.float32)).to("cuda")
+                self._first = self._to_gpu(first)
+                self._second = self._to_gpu(second)
+                self._second_squared = self._second * self._second
+            except torch.cuda.OutOfMemoryError as exc:
+                raise GpuUnavailable("the GPU ran out of memory") from exc
+            return
+
         leakage = np.ascontiguousarray(leakage, dtype=np.float64)
         index: dict[bytes, int] = {}
         classes = np.array([index.setdefault(row.tobytes(), len(index)) for row in leakage])
-        z = _standardize(leakage)
         self._bounds = None
         if len(index) <= max_classes:
             order = np.argsort(classes, kind="stable")
@@ -91,15 +116,20 @@ class _ByteProducts:
         self._z, self._first, self._second = z, first, second
         self._second_squared = np.square(second)  # shared by all threads
 
+    def _to_gpu(self, values: np.ndarray):
+        return self._torch.from_numpy(np.ascontiguousarray(values, np.float32)).to("cuda")
+
     def strongest(self, chunk: slice) -> tuple[np.ndarray, np.ndarray]:
         """Correlation with, and index of, the strongest partner of the samples
         in ``chunk``, both (guesses, samples in chunk)."""
+        if self._torch is not None:
+            return self._strongest_gpu(chunk)
         corr = self._correlate(chunk)
         partner = np.abs(corr).argmax(axis=2)
         return np.take_along_axis(corr, partner[:, :, None], axis=2)[:, :, 0], partner
 
     def _correlate(self, chunk: slice) -> np.ndarray:
-        """(guesses, samples in chunk, second window)."""
+        """(guesses, samples in chunk, second window), on the CPU."""
         a, b = self._first[:, chunk], self._second
         shape = (self._z.shape[1], a.shape[1], b.shape[1])
         if self._bounds is not None:
@@ -121,9 +151,37 @@ class _ByteProducts:
         corr[:, constant] = 0.0
         return corr
 
+    def _strongest_gpu(self, chunk: slice) -> tuple[np.ndarray, np.ndarray]:
+        torch = self._torch
+        try:
+            a, b = self._first[:, chunk], self._second
+            n = self._n
+            corr = torch.empty((self._z.shape[1], a.shape[1], b.shape[1]), device="cuda")
+            for i in range(a.shape[1]):
+                # sum over traces of z * a_i * b = z.T @ (a_i * b)
+                corr[:, i] = (self._z * a[:, i : i + 1]).T @ b
+            mean = (a.T @ b) / n
+            mean_square = (a * a).T @ self._second_squared / n
+            variance = mean_square - mean * mean
+            constant = variance <= TOLERANCE * mean_square
+            variance = torch.where(constant, torch.ones_like(variance), variance)
+            corr /= n * torch.sqrt(variance)
+            corr[:, constant] = 0.0
+            partner = corr.abs().argmax(dim=2)
+            best = torch.gather(corr, 2, partner.unsqueeze(2)).squeeze(2)
+            return best.cpu().numpy(), partner.cpu().numpy()
+        except torch.cuda.OutOfMemoryError as exc:
+            raise GpuUnavailable("the GPU ran out of memory") from exc
+
 
 class BivariateCpaService:
-    """The sample range of ``range_parameters`` is the first window."""
+    """The sample range of ``range_parameters`` is the first window.
+
+    ``use_gpu`` correlates on the GPU (needs PyTorch with CUDA) in float32: True
+    always, False never, None (the default) from ``AUTO_GPU_PAIRS`` pairs on.
+    Without a usable GPU the CPU is used; ``gpu_problem`` then says why if the
+    GPU was asked for, and ``used_gpu`` whether any result came from it.
+    """
 
     def __init__(
         self,
@@ -133,6 +191,7 @@ class BivariateCpaService:
         data_source: DataSource | str,
         max_classes: int = MAX_CLASSES,
         block_values: int = BLOCK_VALUES,
+        use_gpu: bool | None = None,
     ):
         self._reader = project_file_reader
         self._trace_range = range_parameters.trace_range
@@ -140,6 +199,25 @@ class BivariateCpaService:
         self._data_source = data_source
         self._max_classes = max_classes
         self._block_values = block_values
+        self._use_gpu = use_gpu
+        self.gpu_problem: str | None = None  # why the last run fell back to the CPU
+        self.used_gpu = False  # whether the last run got any result from the GPU
+
+    def _find_gpu(self):
+        """The torch module if a GPU is wanted and usable, else None."""
+        self.gpu_problem, self.used_gpu = None, False
+        wanted = self._use_gpu
+        if wanted is None:
+            first, second = self._windows
+            wanted = first.count * second.count >= AUTO_GPU_PAIRS
+        if not wanted:
+            return None
+        try:
+            return usable_gpu()
+        except GpuUnavailable as exc:
+            if self._use_gpu:  # not having a GPU is only a problem if asked for
+                self.gpu_problem = str(exc)
+            return None
 
     def run(
         self,
@@ -166,9 +244,9 @@ class BivariateCpaService:
             np.empty((self._trace_range.count, w.count), dtype=np.float32) for w in self._windows
         ]
         known_parts, results = [], []
-        known = products = strongest = None
-        pool = ThreadPoolExecutor(WORKERS)
-        blas = threadpool_limits(1, user_api="blas")
+        known = chunk_iter = result = None
+        torch = self._find_gpu()
+        pool = blas = None
         try:
             for model, part in track(
                 steps, desc="Bivariate CPA", unit="step", on_progress=on_progress
@@ -179,10 +257,24 @@ class BivariateCpaService:
                 if known is None:
                     known = np.concatenate(known_parts)
                     windows = [_standardize(traces) for traces in windows]
-                if part.start == 0:  # the first block of a byte: start all of them
-                    products = strongest = None  # free the previous byte's copy first
-                    products = _ByteProducts(model.calculate(known), *windows, self._max_classes)
-                    strongest = pool.map(products.strongest, chunks)
+                if part.start == 0:  # the first block of a byte
+                    leakage = model.calculate(known)
+                    if torch is not None:
+                        try:
+                            products = _ByteProducts(
+                                leakage, *windows, self._max_classes, torch=torch
+                            )
+                            chunk_iter = iter([products.strongest(c) for c in chunks])
+                            self.used_gpu = True
+                        except GpuUnavailable as exc:
+                            self.gpu_problem = str(exc)
+                            torch = None  # the rest of the run stays on the CPU
+                    if torch is None:
+                        if pool is None:
+                            pool = ThreadPoolExecutor(WORKERS)
+                            blas = threadpool_limits(1, user_api="blas")
+                        products = _ByteProducts(leakage, *windows, self._max_classes)
+                        chunk_iter = iter(list(pool.map(products.strongest, chunks)))
                     shape = (len(list(model.key_byte_guesses)), first_window.count)
                     result = BivariateByteResult(
                         byte_index=model.byte_location,
@@ -191,12 +283,13 @@ class BivariateCpaService:
                         partner_samples=np.zeros(shape, dtype=np.int64),
                     )
                     results.append(result)
-                corr, partner = next(strongest)
+                corr, partner = next(chunk_iter)
                 result.corr_matrix[:, part] = corr
                 result.partner_samples[:, part] = second_window.start + partner
         finally:
-            pool.shutdown(cancel_futures=True)  # when cancelled: skip what is queued
-            blas.restore_original_limits()
+            if pool is not None:
+                pool.shutdown(cancel_futures=True)  # when cancelled: skip what is queued
+                blas.restore_original_limits()
         return results
 
     def _read(self, batch_range: Range, windows: list[np.ndarray]) -> np.ndarray:

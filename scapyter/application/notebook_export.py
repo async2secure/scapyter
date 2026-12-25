@@ -266,6 +266,7 @@ def cpa_notebook(config: CpaConfig) -> nbformat.NotebookNode:
             "    range_parameters,",
             f"    second_window=Range({window.start}, {window.end}),",
             f"    data_source={config.data_source!r},  # metadata field with the known data",
+            *([] if config.use_gpu is None else [f"    use_gpu={config.use_gpu},"]),
             ")",
             f"results = service.run(leakage_models, batch_size={config.batch_size})",
         ]

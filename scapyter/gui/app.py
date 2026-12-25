@@ -1973,6 +1973,16 @@ class CpaTab(KnownKeyRedraw, AnalysisTab):
             "the first window as the sample range",
         )
         self.window2_from_range.on_click(self._copy_window2)
+        self.compute_on = pn.widgets.Select(
+            label="Compute on",
+            options={"Automatic": "auto", "GPU": "gpu", "CPU": "cpu"},
+            value="auto",
+            width=130,
+            description=(
+                "Bivariate CPA only. Automatic uses the GPU for large window pairs. "
+                "The GPU needs PyTorch with CUDA; without it the CPU is used."
+            ),
+        )
         self.order.param.watch(self._sync_window2, "value")
         self._sync_window2()
         self.byte_locations = pn.widgets.MultiChoice(
@@ -2006,7 +2016,9 @@ class CpaTab(KnownKeyRedraw, AnalysisTab):
             self.round_key.label = f"Round key {keyed.round_key_name} (hex)"
 
     def _sync_window2(self, event=None) -> None:
-        for widget in (self.window2_start, self.window2_end, self.window2_from_range):
+        for widget in (
+            self.window2_start, self.window2_end, self.window2_from_range, self.compute_on
+        ):
             widget.visible = self.order.value == BIVARIATE
 
     def _copy_window2(self, event=None) -> None:
@@ -2040,7 +2052,9 @@ class CpaTab(KnownKeyRedraw, AnalysisTab):
             self.target,
             self.leakage_function,
             self.order,
-            pn.Row(self.window2_start, self.window2_end, self.window2_from_range),
+            pn.Row(
+                self.window2_start, self.window2_end, self.window2_from_range, self.compute_on
+            ),
             self.byte_locations,
             pn.Row(self.round_key, self.use_recovered),
             self.known_key.row(),
@@ -2073,6 +2087,7 @@ class CpaTab(KnownKeyRedraw, AnalysisTab):
                 Range(self.window2_start.value or 0, self.window2_end.value or 0)
                 if bivariate else None
             ),
+            use_gpu=COMPUTE_ON[self.compute_on.value] if bivariate else None,
         )
 
     def apply_config(self, config: CpaConfig) -> None:
@@ -2086,6 +2101,7 @@ class CpaTab(KnownKeyRedraw, AnalysisTab):
         self.order.value = config.order if config.second_window is None else BIVARIATE
         if config.second_window is not None:
             self.window2_start.value, self.window2_end.value = config.second_window.as_tuple
+            self.compute_on.value = {v: k for k, v in COMPUTE_ON.items()}[config.use_gpu]
 
     def run_analysis(self, config, on_progress) -> CpaReport:
         return run_cpa(config, on_progress=on_progress)
@@ -2099,6 +2115,10 @@ class CpaTab(KnownKeyRedraw, AnalysisTab):
                 f"{report.bivariate_noise_level:.3f}. Each point is the strongest partner "
                 f"in window 2 ({window.start}–{window.end})."
             )
+            if report.gpu_problem:
+                note += f" {'Partly ran' if report.used_gpu else 'Ran'} on the CPU: {report.gpu_problem}."
+            elif report.used_gpu:
+                note += " Correlated on the GPU."
         self.results[:] = self.view.show(report, note)
 
 

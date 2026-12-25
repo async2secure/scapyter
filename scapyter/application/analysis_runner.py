@@ -303,6 +303,9 @@ class CpaReport(KeyRecoveryReport):
     config: CpaConfig
     range_parameters: RangeParameters
     results: list[CpaByteResult]
+    # how a bivariate run went; not saved in results files
+    gpu_problem: str | None = None  # why it fell back to the CPU
+    used_gpu: bool = False
 
     @property
     def score_label(self) -> str:
@@ -365,7 +368,8 @@ def run_cpa(
 
         if config.second_window is not None:
             service = BivariateCpaService(
-                reader, range_parameters, config.second_window, config.data_source
+                reader, range_parameters, config.second_window, config.data_source,
+                use_gpu=config.use_gpu,
             )
             models = build_leakage_models(config)
         else:
@@ -376,7 +380,13 @@ def run_cpa(
             models = build_correlation_functions(config)
         results = service.run(models, batch_size=config.batch_size, on_progress=on_progress)
 
-    return CpaReport(config=config, range_parameters=range_parameters, results=results)
+    return CpaReport(
+        config=config,
+        range_parameters=range_parameters,
+        results=results,
+        gpu_problem=getattr(service, "gpu_problem", None),
+        used_gpu=getattr(service, "used_gpu", False),
+    )
 
 
 # ---------------------------------------------------------------------- #

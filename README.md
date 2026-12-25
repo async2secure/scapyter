@@ -36,7 +36,8 @@ run_gui.bat data\smart-card-project\smart_card_project.sx    # Windows (or doubl
   **Order: second** correlates with the squared distance from the mean, for
   masked implementations that handle both shares at the same time. The
   **bivariate** second order multiplies every sample of the sample range with
-  every sample of a second window, for shares handled at different times.
+  every sample of a second window, for shares handled at different times; it can
+  correlate on the GPU (**Compute on**, needs PyTorch with CUDA).
 - **Chosen input**: chosen-plaintext / chosen-ciphertext register attacks
   (round 1, last round, round 2 with K0, AES-256 round 13 with K14). The trace
   blocks for each key byte are detected automatically and can be edited.

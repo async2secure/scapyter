@@ -337,6 +337,9 @@ class CpaConfig(AnalysisConfig):
     second_window: with order 2, a second sample range: correlate with the
     centred product of every sample of ``sample_range`` with every sample of this
     one (bivariate, for shares handled at different times). Keep both small.
+    use_gpu: for bivariate CPA, correlate on the GPU (needs PyTorch with CUDA)
+        in float32; None decides by the number of sample pairs. Must be None
+        without a second_window.
     """
 
     ANALYSIS: ClassVar[str] = "cpa"
@@ -350,6 +353,7 @@ class CpaConfig(AnalysisConfig):
     round_key: str | None = None
     order: int = 1
     second_window: Range | None = None
+    use_gpu: bool | None = None
 
     def __post_init__(self):
         super().__post_init__()
@@ -363,6 +367,8 @@ class CpaConfig(AnalysisConfig):
                 raise ValueError("second_window needs order 2")
             if window.start < 0 or not window.is_valid:
                 raise ValueError(f"second_window {window.as_tuple} is not a valid range")
+        if self.use_gpu is not None and window is None:
+            raise ValueError("use_gpu applies to bivariate CPA; set a second_window")
 
         if self.round_key is not None and self.round_key.strip() == "":
             object.__setattr__(self, "round_key", None)
@@ -405,7 +411,11 @@ class CpaConfig(AnalysisConfig):
         return super().resolve_ranges(trace_count, sample_count)
 
     def to_dict(self) -> dict:
-        return {**super().to_dict(), "second_window": _range_to_json(self.second_window)}
+        return {
+            **super().to_dict(),
+            "second_window": _range_to_json(self.second_window),
+            "use_gpu": self.use_gpu,
+        }
 
     def build_target(self) -> Target:
         return build_target(self.target, self.round_key_bytes)
