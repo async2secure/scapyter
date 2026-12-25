@@ -79,6 +79,7 @@ from scapyter.domain.signal_processing.resync.elastic import (
     refine_elastic_reference,
 )
 from scapyter.domain.signal_processing.resync.normalized_cross_correlation import (
+    Matches,
     NCCResyncProcessor,
     refine_reference,
 )
@@ -510,15 +511,58 @@ def run_chosen(
 # ---------------------------------------------------------------------- #
 RESYNC_GROUP = "resync"  # per-trace shifts/scores stored in an aligned copy
 
+# a runner-up match scoring at least this share of the best one makes the
+# shift ambiguous: the window fits about as well elsewhere
+AMBIGUOUS_RATIO = 0.95
+
+
+class RunnerUpSummary:
+    """For results with per-trace ``shifts``, ``scores``, ``runner_up_shifts``
+    and ``runner_up_scores``: how clearly each best match beat the next one."""
+
+    @property
+    def runner_up_ratio(self) -> np.ndarray:
+        """Runner-up score / best score per trace (nan: no runner-up)."""
+        return Matches(
+            self.shifts, self.scores, self.runner_up_shifts, self.runner_up_scores
+        ).runner_up_ratio
+
+    @property
+    def ambiguous(self) -> np.ndarray:
+        """Traces whose runner-up scores within 5% of the best match."""
+        with np.errstate(invalid="ignore"):
+            return self.runner_up_ratio >= AMBIGUOUS_RATIO
+
+    @property
+    def ambiguous_count(self) -> int:
+        return int(self.ambiguous.sum())
+
+    @property
+    def runner_up_distance(self) -> int | None:
+        """The typical distance (samples) from an ambiguous trace's best match
+        to its runner-up, e.g. the clock period; None if none are. Runner-ups
+        often sit at several multiples of the period, so this is the shortest
+        distance shared by at least a quarter as many traces as the commonest."""
+        ambiguous = self.ambiguous
+        if not ambiguous.any():
+            return None
+        distance = np.abs(
+            self.runner_up_shifts[ambiguous] - np.round(self.shifts[ambiguous])
+        ).astype(np.int64)
+        values, counts = np.unique(distance, return_counts=True)
+        return int(values[counts >= counts.max() / 4][0])
+
 
 @dataclass(frozen=True)
-class ResyncReport:
+class ResyncReport(RunnerUpSummary):
     config: ResyncConfig
     trace_range: Range
     shifts: np.ndarray  # per processed trace, samples moved left (float if subsample)
     scores: np.ndarray  # per processed trace, NCC of the best match
     kept: np.ndarray  # bool per processed trace
     output_path: str
+    runner_up_shifts: np.ndarray  # per processed trace: the best match outside the best peak
+    runner_up_scores: np.ndarray  # nan where there was no room for one
 
     @property
     def kept_count(self) -> int:
@@ -527,6 +571,19 @@ class ResyncReport:
     @property
     def dropped_count(self) -> int:
         return len(self.kept) - self.kept_count
+
+    @property
+    def dropped_poor(self) -> int:
+        """Traces dropped for a best-match correlation below ``min_score``."""
+        if self.config.min_score is None:
+            return 0
+        return int(np.sum(self.scores < self.config.min_score))
+
+    @property
+    def dropped_uncertain(self) -> int:
+        """Traces with a good enough score dropped for a runner-up match
+        reaching ``max_runner_up`` times the best."""
+        return self.dropped_count - self.dropped_poor
 
     @property
     def at_search_limit(self) -> int:
@@ -569,6 +626,7 @@ def resync_reference(config: ResyncConfig, reader) -> np.ndarray:
         iterations=config.refine_iterations,
         subsample=config.subsample,
         min_score=config.min_score,
+        max_runner_up=config.max_runner_up,
     )
 
 
@@ -601,20 +659,19 @@ def compute_alignment(
             progress_steps=trace_range.count,
             trace_range=trace_range,
         )
-        shifts, scores = [], []
+        parts = []
         for batch_range in track(batches, desc="Resync", on_progress=on_progress):
             window = reader.get_batch(batch_range, sample_range=search).traces
-            batch_shifts, batch_scores = processor.align_window(window)
-            shifts.append(batch_shifts)
-            scores.append(batch_scores)
+            parts.append(processor.match_window(window))
         trace_count, sample_count = reader.trace_count, reader.sample_count
 
-    shifts, scores = np.concatenate(shifts), np.concatenate(scores)
-    kept = np.ones(len(shifts), bool) if config.min_score is None else scores >= config.min_score
+    matches = Matches.concat(parts)
+    shifts, scores = matches.shifts, matches.scores
+    kept = matches.keep(config.min_score, config.max_runner_up)
     if not kept.any():
         raise ValueError(
-            f"No trace matched the reference with correlation >= {config.min_score}; "
-            "lower the minimum or pick another window."
+            "No trace passed the match filters (*Drop poor matches* / *Drop uncertain "
+            "matches*); loosen them or pick another window."
         )
     alignment = ResyncAlignment(
         source_trace=np.flatnonzero(kept) + trace_range.start,
@@ -633,6 +690,8 @@ def compute_alignment(
         scores=scores,
         kept=kept,
         output_path=config.resolved_output_path,
+        runner_up_shifts=matches.runner_up_shifts,
+        runner_up_scores=matches.runner_up_scores,
     )
     return alignment, report
 
@@ -715,13 +774,15 @@ def run_resync(
 
 
 @dataclass(frozen=True)
-class ResyncPreview:
+class ResyncPreview(RunnerUpSummary):
     indices: list[int]
     sample_start: int  # of the arrays below
     before: np.ndarray  # (traces, samples) around the search range, as read
     after: np.ndarray  # the same samples after shifting
     shifts: np.ndarray
     scores: np.ndarray
+    runner_up_shifts: np.ndarray
+    runner_up_scores: np.ndarray
 
 
 def preview_resync(config: ResyncConfig, first: int, count: int) -> ResyncPreview:
@@ -742,15 +803,17 @@ def preview_resync(config: ResyncConfig, first: int, count: int) -> ResyncPrevie
         traces = reader.get_batch(Range(first, last), sample_range=read).traces
 
     show = Range(search.start - read.start, search.end - read.start)
-    shifts, scores = processor.align_window(traces[:, show.start : show.end])
-    after = processor.shift_traces(traces, shifts)
+    matches = processor.match_window(traces[:, show.start : show.end])
+    after = processor.shift_traces(traces, matches.shifts)
     return ResyncPreview(
         indices=list(range(first, last)),
         sample_start=search.start,
         before=traces[:, show.start : show.end],
         after=after[:, show.start : show.end],
-        shifts=shifts,
-        scores=scores,
+        shifts=matches.shifts,
+        scores=matches.scores,
+        runner_up_shifts=matches.runner_up_shifts,
+        runner_up_scores=matches.runner_up_scores,
     )
 
 
@@ -764,7 +827,7 @@ WEAK_MATCH_SCORE = 0.5  # median correlation below this: the shifts are unreliab
 
 
 @dataclass(frozen=True)
-class AlignmentCheck:
+class AlignmentCheck(RunnerUpSummary):
     """How well traces already line up, measured without changing them.
 
     Every checked trace is matched to the reference window by
@@ -781,6 +844,8 @@ class AlignmentCheck:
     shifts: np.ndarray  # float, samples (relative to the reference)
     scores: np.ndarray  # correlation of each trace's best match
     jitter: float  # RMS misalignment from the spread across traces, samples
+    runner_up_shifts: np.ndarray  # each trace's best match outside its best peak
+    runner_up_scores: np.ndarray  # nan where there was no room for one
 
     @property
     def median_shift(self) -> float:
@@ -885,24 +950,25 @@ def check_alignment(
             progress_steps=trace_range.count,
             trace_range=trace_range,
         )
-        shifts, scores = [], []
+        parts = []
         total = np.zeros(search.count)
         total_sq = np.zeros(search.count)
         for batch_range in track(batches, desc="Check", on_progress=on_progress):
             window = np.asarray(
                 reader.get_batch(batch_range, sample_range=search).traces, dtype=np.float64
             )
-            batch_shifts, batch_scores = processor.align_window(window)
-            shifts.append(batch_shifts)
-            scores.append(batch_scores)
+            parts.append(processor.match_window(window))
             total += window.sum(axis=0)
             total_sq += (window * window).sum(axis=0)
+    matches = Matches.concat(parts)
     return AlignmentCheck(
         config=config,
         trace_range=trace_range,
-        shifts=np.concatenate(shifts).astype(np.float64),
-        scores=np.concatenate(scores),
+        shifts=matches.shifts.astype(np.float64),
+        scores=matches.scores,
         jitter=estimate_jitter(total, total_sq, trace_range.count),
+        runner_up_shifts=matches.runner_up_shifts,
+        runner_up_scores=matches.runner_up_scores,
     )
 
 

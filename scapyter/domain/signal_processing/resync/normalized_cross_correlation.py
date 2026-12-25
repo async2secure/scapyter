@@ -1,3 +1,5 @@
+from dataclasses import dataclass
+
 import numpy as np
 from scipy.signal import fftconvolve
 
@@ -6,6 +8,50 @@ from scapyter.domain.signal_processing.trace_processor import TraceProcessor
 from scapyter.domain.value_object import Batch, Range
 
 PAD_MODES = ("edge", "zero")
+
+
+@dataclass(frozen=True)
+class Matches:
+    """Each trace's best match, and its runner-up: the best position outside
+    the best peak itself (more than ``peak_halfwidth`` samples away). A
+    runner-up nearly as good as the best means the window also fits
+    elsewhere, e.g. one clock period away, so the shift may be wrong."""
+
+    shifts: np.ndarray  # int64, or float64 with subsample
+    scores: np.ndarray
+    runner_up_shifts: np.ndarray  # int64; meaningless where the score is nan
+    runner_up_scores: np.ndarray  # nan where the search has no room outside the peak
+
+    @classmethod
+    def concat(cls, parts: "list[Matches]") -> "Matches":
+        """The matches of several batches, in order."""
+        return cls(
+            *(np.concatenate([getattr(p, name) for p in parts]) for name in (
+                "shifts", "scores", "runner_up_shifts", "runner_up_scores",
+            ))
+        )
+
+    @property
+    def runner_up_ratio(self) -> np.ndarray:
+        """Runner-up score / best score per trace (nan: no runner-up, or a
+        best score at or below 0, where the ratio means nothing)."""
+        with np.errstate(divide="ignore", invalid="ignore"):
+            ratio = self.runner_up_scores / self.scores
+        return np.where(self.scores > 0, ratio, np.nan)
+
+    def keep(
+        self, min_score: float | None = None, max_runner_up: float | None = None
+    ) -> np.ndarray:
+        """Traces to keep: best score at least ``min_score``, and runner-up
+        below ``max_runner_up`` times the best (an uncertain match is
+        dropped). None skips a test; a trace with no runner-up is kept."""
+        keep = np.ones(len(self.scores), bool)
+        if min_score is not None:
+            keep &= self.scores >= min_score
+        if max_runner_up is not None:
+            with np.errstate(invalid="ignore"):
+                keep &= ~(self.runner_up_ratio >= max_runner_up)
+        return keep
 
 
 class NCCResyncProcessor(TraceProcessor):
@@ -71,6 +117,7 @@ class NCCResyncProcessor(TraceProcessor):
             raise ValueError("the reference window is flat; pick a window with features")
         self.reference = (reference - reference.mean()) / std
         self.window_size = len(reference)
+        self.peak_halfwidth = _peak_halfwidth(self.reference)
 
     # -- alignment ------------------------------------------------------- #
     def align(self, traces: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -90,6 +137,11 @@ class NCCResyncProcessor(TraceProcessor):
 
     def align_window(self, search: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Like ``align`` for traces already cut to ``search_range``."""
+        matches = self.match_window(search)
+        return matches.shifts, matches.scores
+
+    def match_window(self, search: np.ndarray) -> Matches:
+        """Best match and runner-up for traces already cut to ``search_range``."""
         search = np.atleast_2d(search)
         if search.shape[1] != self.search_range.count:
             raise ValueError(
@@ -121,10 +173,27 @@ class NCCResyncProcessor(TraceProcessor):
         best = np.argmax(ncc, axis=1)
         rows = np.arange(len(best))
         scores = ncc[rows, best]
-        shifts = self.search_range.start + best - self.reference_range.start
-        if not self.subsample:
-            return shifts.astype(np.int64), scores
-        return shifts + _parabolic_offset(ncc, best), scores
+        to_shift = self.search_range.start - self.reference_range.start
+        shifts = to_shift + best
+
+        # runner-up: the best position outside the best peak's main lobe
+        positions = np.arange(ncc.shape[1])
+        in_peak = np.abs(positions[None, :] - best[:, None]) <= self.peak_halfwidth
+        outside = np.where(in_peak, -np.inf, ncc)
+        second = np.argmax(outside, axis=1)
+        runner_up_scores = outside[rows, second]
+        runner_up_scores = np.where(np.isfinite(runner_up_scores), runner_up_scores, np.nan)
+
+        if self.subsample:
+            shifts = shifts + _parabolic_offset(ncc, best)
+        else:
+            shifts = shifts.astype(np.int64)
+        return Matches(
+            shifts=shifts,
+            scores=scores,
+            runner_up_shifts=(to_shift + second).astype(np.int64),
+            runner_up_scores=runner_up_scores,
+        )
 
     @property
     def max_shift(self) -> tuple[int, int]:
@@ -157,6 +226,16 @@ class NCCResyncProcessor(TraceProcessor):
         return shift_trace(trace, shift, self.pad_mode)
 
 
+def _peak_halfwidth(reference: np.ndarray) -> int:
+    """Half-width (samples) of a match peak: how far the reference must move
+    against itself before its correlation falls to 0.5. Positions closer to
+    the best match than this belong to the same peak, not a rival match."""
+    n = len(reference)
+    autocorrelation = fftconvolve(reference, reference[::-1], mode="full")[n - 1 :] / n
+    below = np.flatnonzero(autocorrelation[1:] <= 0.5)
+    return int(below[0]) + 1 if len(below) else n
+
+
 def _parabolic_offset(scores: np.ndarray, best: np.ndarray) -> np.ndarray:
     """Offset (-0.5..0.5) of each row's true peak from ``best``, from a
     parabola through the best score and its two neighbours (0 at the edges
@@ -180,6 +259,7 @@ def refine_reference(
     iterations: int = 1,
     subsample: bool = False,
     min_score: float | None = None,
+    max_runner_up: float | None = None,
 ) -> np.ndarray:
     """A less noisy reference window: align ``search_traces`` (traces cut to
     ``search_range``) to ``reference`` (the window's samples), average their
@@ -187,8 +267,9 @@ def refine_reference(
 
     A single trace's window carries that trace's noise, which limits how
     well others can match it; the mean of many aligned windows keeps only
-    the shared feature. Traces matching below ``min_score`` are left out of
-    the mean (all are used if none pass).
+    the shared feature. Traces matching below ``min_score``, or whose
+    runner-up reaches ``max_runner_up`` times the best (likely on the wrong
+    period), are left out of the mean (all are used if none pass).
     """
     search_traces = np.atleast_2d(np.asarray(search_traces, dtype=np.float64))
     reference = np.asarray(reference, dtype=np.float64)
@@ -199,8 +280,9 @@ def refine_reference(
             reference, reference_range, search_range,
             reference_is_window=True, subsample=subsample,
         )
-        shifts, scores = processor.align_window(search_traces)
-        keep = np.ones(len(scores), bool) if min_score is None else scores >= min_score
+        matches = processor.match_window(search_traces)
+        shifts = matches.shifts
+        keep = matches.keep(min_score, max_runner_up)
         if not keep.any():
             keep[:] = True
         windows = np.empty((int(keep.sum()), width))

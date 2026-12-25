@@ -19,6 +19,7 @@ from scapyter.domain.progress import AnalysisCancelled
 from scapyter.domain.value_object import Batch, Range
 from scapyter.infrastructure.h5.readers.h5_project_file_reader import H5ProjectFileReader
 from scapyter.infrastructure.h5.resync_alignment import (
+    ResyncAlignment,
     ResyncedReader,
     is_resync_file,
     open_project_file,
@@ -233,3 +234,46 @@ def test_notebook_reproduces_runner(jitter_file, tmp_path, mode):
     np.testing.assert_array_equal(namespace["shifts"], shifts)
     report = run_resync(replace(config, output_path=str(tmp_path / "runner.h5")), on_progress=quiet)
     np.testing.assert_array_equal(read_all(config.output_path)[0], read_all(report.output_path)[0])
+
+
+def periodic_with_feature(tmp_path, n=80):
+    """A pattern repeating every 10 samples; even traces also carry a one-off
+    feature in the window (a clear match), odd traces don't (uncertain)."""
+    rng = np.random.default_rng(4)
+    cycle = rng.normal(0, 1, 10)
+    feature = rng.normal(0, 3, 12)
+    traces = np.tile(cycle, (n, 30)) + rng.normal(0, 0.05, (n, 300))
+    traces[::2, 124:136] += feature
+    path = tmp_path / "periodic.h5"
+    writer = H5ProjectFileWriter(str(path), n)
+    writer.save_batch(Batch(range(n), traces.astype(np.float32), {"plaintext": np.zeros((n, 16), np.uint8)}))
+    return str(path)
+
+
+def test_max_runner_up_drops_uncertain_matches(tmp_path):
+    path = periodic_with_feature(tmp_path)
+    config = ResyncConfig(
+        file_path=path, reference_window=(100, 160), max_shift=25,
+        output_path=str(tmp_path / "p.resync.h5"), max_runner_up=0.95,
+    )
+    report = run_resync(config, on_progress=quiet)
+    np.testing.assert_array_equal(report.kept, np.arange(80) % 2 == 0)
+    assert report.dropped_uncertain == 40 and report.dropped_poor == 0
+    alignment, _ = ResyncAlignment.load(report.output_path)
+    np.testing.assert_array_equal(alignment.source_trace, np.arange(0, 80, 2))
+
+    # the reference trace (0) has the feature; with only odd traces nothing is clear
+    with pytest.raises(ValueError, match="Drop uncertain"):
+        run_resync(replace(config, trace_range=(1, 2)), on_progress=quiet)
+
+    # the notebook keeps the same traces
+    namespace = execute(config_to_notebook(replace(config, output_path=str(tmp_path / "nb.resync.h5"))))
+    np.testing.assert_array_equal(namespace["keep"], report.kept)
+
+
+def test_max_runner_up_validation_and_round_trip():
+    config = ResyncConfig(file_path="a.h5", reference_window=(1, 5), max_runner_up=0.9)
+    assert config_from_json(config.to_json()) == config
+    for bad in (0.0, 1.5):
+        with pytest.raises(ValueError, match="max_runner_up"):
+            ResyncConfig(file_path="a.h5", reference_window=(1, 5), max_runner_up=bad)
