@@ -82,9 +82,9 @@ class TvlaPlotter:
         if ax is None:
             _, ax = plt.subplots(figsize=(10, 5))
 
-        trace_counts = np.array([result.trace_end for result in results])
+        trace_counts = np.array([result.trace_count for result in results])
 
-        max_t_scores = np.array([np.max(np.abs(result.t_scores)) for result in results])
+        max_t_scores = np.array([result.max_abs_t for result in results])
 
         ax.plot(
             trace_counts,

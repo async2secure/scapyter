@@ -7,7 +7,7 @@ name = "scapyter"
 version = "0.1.0"
 description = "Side-channel analysis toolkit"
 readme = "README.md"
-requires-python = ">=3.8"
+requires-python = ">=3.12"
 
 dependencies = [
     "numpy",
@@ -17,6 +17,8 @@ dependencies = [
     "pandas",
     "jinja2",
     "tqdm",
+    "scipy",  # signal filters, imported by scapyter.application.config
+    "threadpoolctl",
 ]
 
 authors = [
@@ -29,12 +31,28 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
+gui = [
+    "panel>=1.10,<2",
+    "nbformat>=5",
+]
+gpu = [
+    "torch",  # optional: chosen-input attacks on a CUDA GPU
+]
 dev = [
     "jupyter",
     "black",
     "pytest",
     "scipy",
+    "panel>=1.10,<2",
+    "nbformat>=5",
 ]
+
+[project.scripts]
+scapyter-gui = "scapyter.gui.app:main"
 
 [tool.setuptools.packages.find]
 include = ["scapyter*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

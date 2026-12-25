@@ -90,3 +90,60 @@ def test_trace_processing_service_keeps_odd_traces(tmp_path):
     print(result)
 
     np.testing.assert_array_equal(result, expected)
+
+
+class IdentityProcessor(TraceProcessor):
+    def process(self, batch: Batch) -> Batch:
+        return batch
+
+    def output_shape(self, input_shape):
+        return input_shape
+
+
+class HalveSamplesProcessor(TraceProcessor):
+    def process(self, batch: Batch) -> Batch:
+        return Batch(indices=batch.indices, traces=batch.traces[:, ::2], metadata=batch.metadata)
+
+    def output_shape(self, input_shape):
+        trace_count, sample_count = input_shape
+        return trace_count, (sample_count + 1) // 2
+
+
+def _write_raw_input(path):
+    from scapyter.infrastructure.h5.trace_scaling import TraceScaling
+    from scapyter.infrastructure.h5.writers.h5_project_file_writer import (
+        H5ProjectFileWriter,
+    )
+
+    codes = np.arange(12, dtype=np.int16).reshape(3, 4)
+    writer = H5ProjectFileWriter(
+        str(path), 3, scaling=TraceScaling(gain=0.5, offset=1.0), horiz_interval=1e-9
+    )
+    writer.save_batch(
+        Batch(indices=range(3), traces=codes, metadata={"plaintext": np.zeros((3, 16), np.uint8)})
+    )
+    return codes
+
+
+def test_raw_input_is_written_out_as_volts_with_sample_period(tmp_path):
+    input_path, output_path = tmp_path / "in.h5", tmp_path / "out.h5"
+    codes = _write_raw_input(input_path)
+
+    TraceProcessingService(str(input_path), str(output_path), IdentityProcessor()).run(batch_size=2)
+
+    with h5py.File(output_path, "r") as hf:
+        assert hf["traces"].dtype == np.float32
+        np.testing.assert_allclose(hf["traces"][:], codes * 0.5 - 1.0)
+        assert "trace_format" not in hf.attrs
+        assert hf.attrs["horiz_interval"] == 1e-9
+
+
+def test_sample_period_is_dropped_when_processor_changes_time_axis(tmp_path):
+    input_path, output_path = tmp_path / "in.h5", tmp_path / "out.h5"
+    _write_raw_input(input_path)
+
+    TraceProcessingService(str(input_path), str(output_path), HalveSamplesProcessor()).run()
+
+    with h5py.File(output_path, "r") as hf:
+        assert hf["traces"].shape == (3, 2)
+        assert "horiz_interval" not in hf.attrs

@@ -14,6 +14,7 @@ from scapyter.domain.analysis.correlation.value_objects.progressive_cpa_result i
 from scapyter.domain.progress_range.progress_range import get_progress_batch
 from scapyter.domain.repository.project_file_reader import ProjectFileReader
 from scapyter.domain.value_object import (
+    field_name,
     TraceAndModeledLeakage,
     CpaByteResult,
     RangeParameters,
@@ -27,7 +28,7 @@ class ProgressiveCorrelationService:
         self,
         range_parameters: RangeParameters,
         project_file_reader: ProjectFileReader,
-        data_source: DataSource,
+        data_source: DataSource | str,
     ):
         self._project_file_reader = project_file_reader
         self._range_parameters = range_parameters
@@ -60,7 +61,7 @@ class ProgressiveCorrelationService:
                 sample_range=self._range_parameters.sample_range,
             )
 
-            known_data = batch.metadata[self._data_source.value]
+            known_data = batch.metadata[field_name(self._data_source)]
 
             trace_statistics_accumulator.update(batch.traces)
 

@@ -885,6 +885,48 @@ class AesKeyScheduler:
         return block[1:] + block[:1] if to_left else block[-1:] + block[:-1]
 
 
+AES_ROUNDS = {16: 10, 32: 14}  # key length in bytes -> number of rounds
+
+
+def key_rounds(key_length: int) -> list[int]:
+    """Rounds a key of ``key_length`` bytes can start from.
+
+    An AES-128 key is one round key, K0..K10. An AES-256 key is two
+    consecutive round keys: K0|K1 (the master key), K2|K3, ... K12|K13, or
+    K13|K14 (the last two), named by the first one's round.
+    """
+    if key_length not in AES_ROUNDS:
+        raise ValueError(f"AES key must be 16 or 32 bytes, got {key_length}")
+    if key_length == 16:
+        return list(range(11))
+    return list(range(0, 13, 2)) + [13]
+
+
+def round_keys(key: bytes, key_round: int = 0) -> list[bytes]:
+    """Every round key K0..Kn of the AES key schedule containing ``key``.
+
+    ``key`` is the round key(s) found at ``key_round`` (see ``key_rounds``),
+    e.g. the last round key from a CPA on the ciphertext with ``key_round=10``.
+    """
+    key = bytes(key)
+    if key_round not in key_rounds(len(key)):
+        raise ValueError(
+            f"a {len(key)}-byte key cannot start at round {key_round}; "
+            f"choose one of {key_rounds(len(key))}"
+        )
+    if key_round == 0:
+        master = key
+    elif len(key) == 16:
+        master = AesKeyScheduler(key_round, 0, key).schedule()
+    else:  # AES-256: the master key is K0|K1
+        master = AesKeyScheduler(key_round, 0, key).schedule() + AesKeyScheduler(
+            key_round, 1, key
+        ).schedule()
+    return [
+        AesKeyScheduler(0, r, master).schedule() for r in range(AES_ROUNDS[len(key)] + 1)
+    ]
+
+
 if __name__ == "__main__":
     key_str = (
         "94 28 5d 4d 6d cf ec 08 d8 ac dd f6 be 25 a4 99 "

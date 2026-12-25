@@ -6,24 +6,39 @@ from scapyter.domain.analysis.correlation.value_objects.trace_statistics import 
 
 
 class TraceStatisticsAccumulator:
+    """Streaming per-sample mean/variance.
+
+    Uses Chan et al.'s parallel update (mean + sum of squared deviations)
+    instead of E[x^2] - E[x]^2, which loses precision when traces carry a
+    large DC offset relative to their spread.
+    """
+
     def __init__(self):
-        self.acc_x2 = None
-        self.trace_sum = None
+        self.mean = None
+        self.m2 = None
         self.processed_traces = 0
 
     def update(self, traces):
-        batch_sum = traces.sum(axis=0, dtype=np.float64)
+        traces = np.asarray(traces, dtype=np.float64)
+        batch_n = traces.shape[0]
+        if batch_n == 0:
+            return
 
-        if self.trace_sum is None:
-            self.trace_sum = batch_sum
-            self.acc_x2 = np.square(traces, dtype=np.float64).sum(axis=0)
+        batch_mean = traces.mean(axis=0)
+        batch_m2 = np.square(traces - batch_mean).sum(axis=0)
+
+        if self.mean is None:
+            self.mean = batch_mean
+            self.m2 = batch_m2
         else:
-            self.trace_sum += batch_sum
-            self.acc_x2 += np.square(traces, dtype=np.float64).sum(axis=0)
+            n = self.processed_traces
+            total = n + batch_n
+            delta = batch_mean - self.mean
+            self.mean = self.mean + delta * (batch_n / total)
+            self.m2 = self.m2 + batch_m2 + np.square(delta) * (n * batch_n / total)
 
-        self.processed_traces += traces.shape[0]
+        self.processed_traces += batch_n
 
     def compute(self) -> TraceStatistics:
-        mean = self.trace_sum / self.processed_traces
-        variance = self.acc_x2 / self.processed_traces - mean**2
-        return TraceStatistics(mean, variance, self.processed_traces)
+        variance = self.m2 / self.processed_traces
+        return TraceStatistics(self.mean.copy(), variance, self.processed_traces)
